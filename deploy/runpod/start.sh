@@ -58,7 +58,7 @@ fi
 
 start-stop-daemon --start --background --make-pidfile \
     --pidfile "$log_dir/backend.pid" \
-    --chdir "$root_dir/Backend" \
+    --chdir "$root_dir/backend" \
     --startas /usr/bin/env \
     --output "$log_dir/backend.log" -- \
     APP_ENV=production \
@@ -72,7 +72,7 @@ start-stop-daemon --start --background --make-pidfile \
 
 start-stop-daemon --start --background --make-pidfile \
     --pidfile "$log_dir/worker.pid" \
-    --chdir "$root_dir/Backend" \
+    --chdir "$root_dir/backend" \
     --startas /usr/bin/env \
     --output "$log_dir/worker.log" -- \
     APP_ENV=production \
@@ -93,7 +93,7 @@ start-stop-daemon --start --background --make-pidfile \
 
 if [[ ! -f "$root_dir/frontend/.next/BUILD_ID" ]]; then
     (
-        cd "$root_dir/Frontend"
+        cd "$root_dir/frontend"
         NEXT_PUBLIC_API_URL=/backend \
         NEXT_PUBLIC_GENAI_URL=/genai \
         NEXT_PUBLIC_ORPHEUS_USER_ID=11111111-1111-4111-8111-111111111111 \
@@ -105,7 +105,7 @@ fi
 
 start-stop-daemon --start --background --make-pidfile \
     --pidfile "$log_dir/frontend.pid" \
-    --chdir "$root_dir/Frontend" \
+    --chdir "$root_dir/frontend" \
     --startas /usr/bin/env \
     --output "$log_dir/frontend.log" -- \
     NEXT_PUBLIC_API_URL=/backend \
