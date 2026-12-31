@@ -17,6 +17,7 @@ from app.models.orm import (
     CharacterORM,
     MediaAssetORM,
 )
+from app.services.studio_jobs import is_studio_job
 
 ASSET_TYPES = {
     "source": "character_source",
@@ -60,6 +61,16 @@ class CharacterPersistService:
         if job is not None and job.project_id != project_id:
             # Same owner locking into casting project — rebind.
             job.project_id = project_id
+
+        if is_studio_job(job_id):
+            # The backend ran this job itself, so there is no upstream to ask.
+            if job is None:
+                raise AppError(
+                    code="JOB_NOT_FOUND",
+                    message="Character job not found. Upload the still again.",
+                    status_code=404,
+                )
+            return job
 
         if job is None:
             try:

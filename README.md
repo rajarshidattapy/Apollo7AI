@@ -61,7 +61,7 @@ The **production genome**: an interactive node graph of every stage and agent. T
 
 ### Character lock
 
-Identity is a first-class object. Each character gets a normalized reference sheet and an eight-angle identity grid from the character service, checksum-bound, before any video job can reference them.
+Identity is a first-class object. Each character gets a normalized reference sheet and an eight-angle identity grid (from ElevenLabs), checksum-bound, before any video job can reference them.
 
 ![Character lock](public/character.png)
 
@@ -151,8 +151,7 @@ OrpheusAI/
 │   ├── app/domain/               domain models (production, continuity, bible…)
 │   ├── app/integrations/         character / media / video / LLM clients
 │   ├── app/workers/              ARQ background tasks
-│   ├── alembic/                  migrations (001 → 007)
-│   ├── postman/                  collections + local environment
+│   ├── alembic/                  migrations (001 → 008)
 │   └── scripts/                  curl smoke tests + sample stories
 │
 ├── microservices/
@@ -195,6 +194,8 @@ Each stage produces a programmatic artifact and, where marked, waits on a human 
 | `CINEMATIC_MEDIA_MODE=local` | Renders an honest slate master (H.264/AAC), marked `not_for_publication`. For end-to-end workflow testing — never presented as generated footage. |
 | `CINEMATIC_MEDIA_MODE=elevenlabs` | Default. The backend calls ElevenLabs directly for images, video and speech, with Sarvam as the speech fallback. |
 | `CINEMATIC_MEDIA_MODE=services` | The microservice path: ElevenLabs identity/world plates → character normalization → ElevenLabs performance → provider compile → keyframe gate → per-scene generation + critique → conform, mix, deliver. |
+
+The mode also decides where the studio's **character lock** and **Start video job** run. With `elevenlabs` the backend runs them itself and the character and video microservices are not needed. Each scene gets a first frame from the locked plates, a clip, and at most one automatic retake when the critic rejects it; the scenes are then joined with `ffmpeg`. Every generation ID is saved, so a job interrupted by a restart continues on the next status request without paying twice.
 
 Deterministic creative drafts exist **only** in local development. Staging and production fail rather than silently substituting mock creative work.
 
@@ -292,6 +293,8 @@ Open **http://localhost:3000/production**.
 Every response carries an `X-Request-Id`.
 
 ### Optional local microservices
+
+Only needed with `CINEMATIC_MEDIA_MODE=services`.
 
 ```bash
 # Character service :8003
@@ -406,6 +409,18 @@ GET  /v1/cinematic/projects/{id}/assets/{type}/{eid}
 GET  /v1/cinematic/projects/{id}/master
 ```
 
+### Studio jobs on the backend
+
+```
+POST /v1/character-jobs                               GET  /v1/character-jobs/{id}
+POST /v1/projects/{id}/video-jobs                     POST /v1/video-jobs
+GET  /v1/video-jobs/{id}                              GET  /v1/video-jobs/{id}/assets/{aid}
+POST /v1/video-jobs/{id}/resume                       POST /v1/video-jobs/{id}/cancel
+POST /v1/video-jobs/{id}/scenes/{sid}/video/retry     ← optional {"instruction": "…"}
+```
+
+With `CINEMATIC_MEDIA_MODE=elevenlabs` there is no approval step: approve, audio upload, and asset revision return **409**. Cancelling does not refund generations that ElevenLabs has already started.
+
 ### Video service (`/v1/video-jobs`)
 
 All mutations require an `Idempotency-Key`; the trusted backend also sends `X-Orpheus-Actor-Id` for approval audit. Polling supports `ETag` / `If-None-Match` / `304` / `Retry-After`; asset reads support a single byte range. A stale asset, checksum, scene version, or audio version returns **409**.
@@ -441,8 +456,6 @@ cd microservices/character && python -m pytest
 export CLERK_SESSION_TOKEN='eyJ...'
 cd backend && ./scripts/curl_e2e.sh
 ```
-
-Or import `backend/postman/OrpheusAI_Screenplay.postman_collection.json` with `OrpheusAI_Local.postman_environment.json`.
 
 **Covered:** one-request autopilot delivery, every creative approval, two-stage character references, checksum-bound world references, per-scene audio, exact-version keyframe regeneration, forced provider failure + scene retry, authenticated asset downloads, and final MP4 probes for H.264, AAC, 1920×1080, 24 fps, and exact duration. The production room is browser-tested at desktop, tablet, and mobile widths.
 

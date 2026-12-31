@@ -21,14 +21,24 @@ import {
   STUDIO_RAIL_LABEL,
   STUDIO_RAIL_META,
 } from "@/lib/studio-rail";
-import { StudioButton, StudioLinkButton } from "@/components/studio/StudioControls";
+import {
+  StudioButton,
+  StudioInput,
+  StudioLinkButton,
+} from "@/components/studio/StudioControls";
 import { CriticJuryPanel } from "@/components/production/CriticJuryPanel";
-import { ensureCastingProjectId, fetchCharacterAssetObjectUrl } from "@/lib/api";
+import {
+  ensureCastingProjectId,
+  fetchCharacterAssetObjectUrl,
+  formatApiError,
+} from "@/lib/api";
 import {
   createVideoJob,
   createVideoJobFromProject,
+  fetchVideoAssetObjectUrl,
   pollVideoJob,
   resumeVideoJob,
+  retryVideoScene,
   type VideoJob,
 } from "@/lib/video-api";
 import {
@@ -54,6 +64,10 @@ const WorkflowCanvas = dynamic(
   },
 );
 
+function errorText(err: unknown, fallback: string): string {
+  return formatApiError(err instanceof Error ? err.message : "", fallback);
+}
+
 function viewerCopy(scene: MockScene, live: boolean): string {
   switch (scene.status) {
     case "generating":
@@ -71,7 +85,7 @@ function viewerCopy(scene: MockScene, live: boolean): string {
         : "Approved plate locked in the cut. Preview stands in for picture + sound.";
     case "review":
       return live
-        ? "Boundary plates ready — approve or revise."
+        ? scene.error || "Boundary plates ready — approve or revise."
         : "Preview placeholder for generated picture + sound. Decide below.";
     default:
       return "Preview placeholder for generated picture + sound.";
@@ -153,6 +167,7 @@ export function ProductionWorkspace() {
   const { getToken, isSignedIn } = useAuth();
   const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sceneNote, setSceneNote] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [liveJob, setLiveJob] = useState<VideoJob | null>(null);
   const [canvasNodeId, setCanvasNodeId] = useState<string | null>(null);
@@ -231,7 +246,7 @@ export function ProductionWorkspace() {
         timer = window.setTimeout(tick, result.retryAfterMs || 3000);
       } catch (err) {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Video poll failed");
+          setError(errorText(err, "Video poll failed"));
           timer = window.setTimeout(tick, 5000);
         }
       }
@@ -306,25 +321,64 @@ export function ProductionWorkspace() {
         tick: production.tick + 1,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to start video job");
+      setError(errorText(err, "Failed to start video job"));
     } finally {
       setBusy(false);
     }
   };
 
-  const onResume = async () => {
+  const changeJob = async (
+    change: (jobId: string) => Promise<unknown>,
+    failure: string,
+  ) => {
     if (!production?.videoJobId) return;
     setBusy(true);
     setError(null);
     try {
-      await resumeVideoJob(() => getToken(), production.videoJobId);
+      await change(production.videoJobId);
       const polled = await pollVideoJob(
         () => getToken(),
         production.videoJobId,
       );
       if (polled.job) applyJob(polled.job);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Resume failed");
+      setError(errorText(err, failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onResume = () =>
+    changeJob((jobId) => resumeVideoJob(() => getToken(), jobId), "Resume failed");
+
+  const onRegenerate = (videoSceneId: string) =>
+    changeJob(async (jobId) => {
+      await retryVideoScene(
+        () => getToken(),
+        jobId,
+        videoSceneId,
+        sceneNote.trim() || undefined,
+      );
+      setSceneNote("");
+    }, "Regenerating the scene failed");
+
+  const onDownload = async (job: VideoJob, assetId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const url = await fetchVideoAssetObjectUrl(
+        () => getToken(),
+        job.job_id,
+        assetId,
+        job.assets[assetId]?.current_version,
+      );
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${production?.title || "film"}.mp4`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch (err) {
+      setError(errorText(err, "Download failed"));
     } finally {
       setBusy(false);
     }
@@ -362,11 +416,21 @@ export function ProductionWorkspace() {
 
   const live = Boolean(production.videoJobId);
   const blocked = liveJob?.status === "blocked_characters";
+  const stopped =
+    liveJob?.status === "needs_attention" ||
+    liveJob?.status === "failed" ||
+    liveJob?.status === "cancelled";
+  const jobError = stopped
+    ? (liveJob?.error?.message as string | undefined)
+    : undefined;
+  const liveScene = liveJob?.scenes.find(
+    (s) => s.scene_id === scene.videoSceneId,
+  );
+  const canRegenerate =
+    liveScene?.status === "completed" || liveScene?.status === "failed";
+  const finalAssetId = liveJob?.final_video_asset_id;
   const showCriticJury = canvasNodeId === "critic";
-  const previewIsVideo =
-    Boolean(scene.previewUrl?.includes("scene_video")) ||
-    Boolean(scene.previewUrl?.includes("project_video")) ||
-    scene.status === "approved";
+  const previewIsVideo = scene.previewKind === "video";
 
   const selectScene = (id: string) => {
     setSelectedSceneId(id);
@@ -534,6 +598,11 @@ export function ProductionWorkspace() {
                       ) : null}
                     </div>
                   ) : null}
+                  {scene.error || jobError ? (
+                    <p className="mt-3 text-sm text-arena-sun">
+                      {scene.error || jobError}
+                    </p>
+                  ) : null}
                   <dl className="mt-5 space-y-2 border-t border-arena-line-dark pt-4 font-mono text-[10px] uppercase tracking-[0.14em]">
                     <div className="flex justify-between gap-4">
                       <dt className="text-arena-sepia">Confidence</dt>
@@ -559,6 +628,18 @@ export function ProductionWorkspace() {
                     </div>
                   </dl>
 
+                  {canRegenerate ? (
+                    <div className="mt-6">
+                      <StudioInput
+                        aria-label="What should change in this scene?"
+                        placeholder="What should change? (optional)"
+                        maxLength={2000}
+                        value={sceneNote}
+                        onChange={(e) => setSceneNote(e.target.value)}
+                      />
+                    </div>
+                  ) : null}
+
                   <div className="mt-6 flex flex-wrap gap-2">
                     {!live ? (
                       <StudioButton
@@ -576,6 +657,34 @@ export function ProductionWorkspace() {
                         onClick={() => void onResume()}
                       >
                         Resume cast check
+                      </StudioButton>
+                    ) : null}
+                    {finalAssetId && liveJob ? (
+                      <StudioButton
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void onDownload(liveJob, finalAssetId)}
+                      >
+                        Download film
+                      </StudioButton>
+                    ) : null}
+                    {stopped ? (
+                      <StudioButton
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void onResume()}
+                      >
+                        Resume job
+                      </StudioButton>
+                    ) : null}
+                    {canRegenerate && liveScene ? (
+                      <StudioButton
+                        type="button"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void onRegenerate(liveScene.scene_id)}
+                      >
+                        Regenerate scene
                       </StudioButton>
                     ) : null}
                     <StudioButton

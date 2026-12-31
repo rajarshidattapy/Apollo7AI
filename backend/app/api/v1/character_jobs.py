@@ -1,4 +1,8 @@
-"""Clerk-protected proxy to the Character Normalization microservice."""
+"""Character lock jobs.
+
+They run in the backend with ElevenLabs, or in the Character Normalization
+microservice when ``CINEMATIC_MEDIA_MODE`` is not ``elevenlabs``.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, File, Form, Header, Response, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.security import get_current_user_id
@@ -15,6 +20,8 @@ from app.integrations.character_service import character_service_client
 from app.models.orm import CharacterNormalizationJobORM, MediaAssetORM
 from app.services.character_persist_service import character_persist_service
 from app.services.project_service import project_service
+from app.services.studio_character_service import studio_character_service
+from app.services.studio_jobs import is_studio_job
 
 router = APIRouter(prefix="/v1/character-jobs", tags=["character-jobs"])
 
@@ -50,6 +57,20 @@ async def create_character_job(
         )
 
     key = (idempotency_key or "").strip() or f"backend-{uuid4()}"
+    if settings.cinematic_media_mode == "elevenlabs":
+        job = await studio_character_service.create(
+            session,
+            project_id=project_id,
+            user_id=user_id,
+            content=content,
+            idempotency_key=key[:200],
+        )
+        return {
+            "job_id": job.job_id,
+            "status": job.status,
+            "project_id": str(job.project_id),
+            "status_url": f"/v1/character-jobs/{job.job_id}",
+        }
     accepted = await character_service_client.create_job(
         filename=image.filename or "character.png",
         content=content,
@@ -99,6 +120,11 @@ async def get_character_job(
     if job is None or job.owner_id != user_id:
         raise AppError(code="JOB_NOT_FOUND", message="Character job not found.", status_code=404)
 
+    if is_studio_job(job_id):
+        return character_persist_service.rewrite_payload_assets(
+            studio_character_service.status(job), job, fallback_job_id=job_id
+        )
+
     payload = await character_service_client.get_job(job_id)
     job = await character_persist_service.ingest_if_needed(
         session, job=job, upstream=payload
@@ -147,6 +173,13 @@ async def get_character_job_asset(
                 media_type=media.mime_type or "image/png",
                 headers={"Cache-Control": "private, max-age=300"},
             )
+
+    if is_studio_job(job_id):
+        raise AppError(
+            code="ASSET_NOT_FOUND",
+            message="This plate is not generated yet.",
+            status_code=404,
+        )
 
     body, content_type = await character_service_client.get_asset_bytes(job_id, asset_name)
     return Response(

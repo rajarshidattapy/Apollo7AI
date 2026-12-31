@@ -36,6 +36,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # The video job poller reads these across origins.
+    expose_headers=["ETag", "Retry-After"],
 )
 
 

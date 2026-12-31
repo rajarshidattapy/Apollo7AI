@@ -133,7 +133,7 @@ export function buildProductionFromBackend(args: {
       confidence: 84,
       currentTask: "Awaiting cast lock + video job",
       delegatedAgent: "AI Director",
-      expectedOutcome: "Approve boundary plates after Start video job",
+      expectedOutcome: "A clip per scene, then one film, after Start video job",
       stream: [
         `Backend project ${args.backendProjectId.slice(0, 8)}`,
         `${scenes.length} dynamic scenes from ${args.videoPackage ? "video-gen-prompt" : "screenplay"}`,

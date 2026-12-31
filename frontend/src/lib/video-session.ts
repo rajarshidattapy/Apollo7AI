@@ -352,8 +352,14 @@ export function mergeVideoJobIntoProduction(
       null;
 
     let previewUrl: string | null = scene.previewUrl ?? null;
+    let previewKind = scene.previewKind;
     if (previewAssetId && job.assets[previewAssetId]) {
       const asset = job.assets[previewAssetId];
+      previewKind =
+        previewAssetId === upstream.completed_video_asset_id ||
+        asset.kind === "scene_video"
+          ? "video"
+          : "image";
       const version = asset.versions.find(
         (v) => v.version === asset.current_version,
       );
@@ -372,6 +378,8 @@ export function mergeVideoJobIntoProduction(
       status: mapVideoSceneStatus(upstream.status),
       videoSceneId: upstream.scene_id,
       previewUrl,
+      previewKind,
+      error: (upstream.error?.message as string | undefined) ?? null,
       score:
         upstream.status === "completed"
           ? Math.max(scene.score, 8.2)
@@ -425,7 +433,7 @@ export function mergeVideoJobIntoProduction(
     stage,
     genomeProgress: Math.max(
       production.genomeProgress,
-      Math.round(job.progress?.percent ?? 0),
+      (job.progress?.percent ?? 0) / 100,
     ),
     currentSceneId: focusMock?.id ?? production.currentSceneId,
     scenes,
@@ -436,7 +444,15 @@ export function mergeVideoJobIntoProduction(
           ? "Character plates blocked — resume after cast is ready"
           : job.status === "awaiting_scene_approval"
             ? "Boundary plates ready — approve the cut"
-            : production.director.currentTask,
+            : job.status === "generating_scene_images"
+              ? "Generating the first frame of each scene"
+              : job.status === "generating_videos"
+                ? "Generating scene clips"
+                : job.status === "assembling"
+                  ? "Joining the scenes into one film"
+                  : job.status === "completed"
+                    ? "Film ready"
+                    : production.director.currentTask,
       reasoning:
         job.error && typeof job.error === "object"
           ? String(

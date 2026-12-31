@@ -165,6 +165,8 @@ class CharacterNormalizationJobORM(TimestampMixin, Base):
     owner_id: Mapped[str] = mapped_column(String(255), index=True)
     status: Mapped[str] = mapped_column(String(64), default="queued")
     asset_ids: Mapped[dict] = mapped_column(JSONB, default=dict)
+    # Progress of a job the backend runs itself (see services/studio_jobs.py).
+    state: Mapped[dict] = mapped_column(JSONB, default=dict)
     character_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True), ForeignKey("characters.id"), nullable=True
     )

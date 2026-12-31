@@ -157,19 +157,19 @@ export type CharacterJobStatusValue =
   | "deleted";
 
 export interface CharacterJobAsset {
-  volume_uri: string;
+  volume_uri?: string;
   files_api_url: string;
-  mime_type: string;
-  bytes: number;
-  sha256: string;
+  mime_type?: string;
+  bytes?: number;
+  sha256?: string;
 }
 
 export interface CharacterJobAccepted {
   job_id: string;
-  run_id: number;
+  run_id?: number;
   status: "queued";
   status_url: string;
-  costs_url: string;
+  costs_url?: string;
   idempotent_replay?: boolean;
 }
 

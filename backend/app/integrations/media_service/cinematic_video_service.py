@@ -448,7 +448,7 @@ class CinematicVideoServiceClient:
         return await review_clip(
             contents[0]
             if len(contents) == 1
-            else await self._concatenate_mp4(contents),
+            else await self.concatenate_mp4(contents),
             prompt=clips[0]["prompt"],
             keyframe=self._keyframe(clips[0]),
             settings=self.settings,
@@ -821,7 +821,7 @@ class CinematicVideoServiceClient:
             clips.append(await self._download_clip(flows, item))
         if len(clips) == 1:
             return clips[0], "video/mp4"
-        content = await self._concatenate_mp4(clips)
+        content = await self.concatenate_mp4(clips)
         return content, "video/mp4"
 
     @staticmethod
@@ -834,7 +834,7 @@ class CinematicVideoServiceClient:
         return content
 
     @staticmethod
-    async def _concatenate_mp4(clips: list[bytes]) -> bytes:
+    async def concatenate_mp4(clips: list[bytes]) -> bytes:
         return await asyncio.to_thread(
             CinematicVideoServiceClient._concatenate_mp4_sync,
             clips,

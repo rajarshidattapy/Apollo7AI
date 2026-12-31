@@ -1,4 +1,8 @@
-"""Clerk-protected proxy to the Scene / Video Generation microservice."""
+"""Studio video jobs.
+
+They run in the backend with ElevenLabs, or in the Scene / Video Generation
+microservice when ``CINEMATIC_MEDIA_MODE`` is not ``elevenlabs``.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +23,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.security import get_current_user_id
@@ -26,6 +31,8 @@ from app.dependencies import get_project_for_user
 from app.integrations.video_service import video_service_client
 from app.models.orm import ProjectORM, VideoJobORM
 from app.services.project_service import project_service
+from app.services.studio_jobs import is_studio_job
+from app.services.studio_video_service import payload_etag, studio_video_service
 from app.services.video_job_assembler import video_job_assembler
 
 router = APIRouter(tags=["video-jobs"])
@@ -45,6 +52,55 @@ async def _owned_job(
     if job is None or job.owner_id != user_id:
         raise AppError(code="JOB_NOT_FOUND", message="Video job not found.", status_code=404)
     return job
+
+
+async def _create_job(
+    session: AsyncSession,
+    *,
+    body: dict[str, Any],
+    project_id: UUID,
+    user_id: str,
+    idempotency_key: str,
+) -> dict[str, Any]:
+    if settings.cinematic_media_mode == "elevenlabs":
+        job = await studio_video_service.create(
+            session,
+            project_id=project_id,
+            user_id=user_id,
+            body=body,
+            idempotency_key=idempotency_key,
+        )
+        accepted: dict[str, Any] = {"job_id": job.job_id, "status": job.status}
+        project_id = job.project_id
+    else:
+        accepted = await video_service_client.create_job(
+            body, idempotency_key=idempotency_key
+        )
+        await _persist_accepted(
+            session, accepted=accepted, project_id=project_id, user_id=user_id
+        )
+    return {
+        **accepted,
+        "project_id": str(project_id),
+        "status_url": f"/v1/video-jobs/{accepted['job_id']}",
+    }
+
+
+async def _studio_result(session: AsyncSession, job: VideoJobORM) -> dict[str, Any]:
+    await session.refresh(job)
+    return studio_video_service.render(job)
+
+
+def _microservice_only(job_id: str) -> None:
+    if is_studio_job(job_id):
+        raise AppError(
+            code="NOT_SUPPORTED",
+            message=(
+                "Scenes run without an approval step here. Use the scene retry with "
+                "an instruction to change one."
+            ),
+            status_code=409,
+        )
 
 
 async def _persist_accepted(
@@ -94,16 +150,13 @@ async def create_video_job_from_project(
 ) -> dict[str, Any]:
     """Assemble create body from screenplay + locked cast, then proxy upstream."""
     body = await video_job_assembler.build_from_project(session, project)
-    key = _idempotency(idempotency_key)
-    accepted = await video_service_client.create_job(body, idempotency_key=key[:200])
-    job_id = await _persist_accepted(
-        session, accepted=accepted, project_id=project.id, user_id=user_id
+    return await _create_job(
+        session,
+        body=body,
+        project_id=project.id,
+        user_id=user_id,
+        idempotency_key=_idempotency(idempotency_key)[:200],
     )
-    return {
-        **accepted,
-        "project_id": str(project.id),
-        "status_url": f"/v1/video-jobs/{job_id}",
-    }
 
 
 @router.post("/v1/video-jobs", status_code=status.HTTP_202_ACCEPTED)
@@ -132,16 +185,13 @@ async def create_video_job_passthrough(
         ) from exc
 
     await project_service._get_owned(session, project_id, user_id)
-    key = _idempotency(idempotency_key)
-    accepted = await video_service_client.create_job(body, idempotency_key=key[:200])
-    job_id = await _persist_accepted(
-        session, accepted=accepted, project_id=project_id, user_id=user_id
+    return await _create_job(
+        session,
+        body=body,
+        project_id=project_id,
+        user_id=user_id,
+        idempotency_key=_idempotency(idempotency_key)[:200],
     )
-    return {
-        **accepted,
-        "project_id": str(project_id),
-        "status_url": f"/v1/video-jobs/{job_id}",
-    }
 
 
 @router.get("/v1/video-jobs/{job_id}")
@@ -153,6 +203,13 @@ async def get_video_job(
 ) -> Response:
     job = await _owned_job(session, job_id, user_id)
     if_none_match = request.headers.get("If-None-Match")
+    if is_studio_job(job_id):
+        payload = await studio_video_service.snapshot(job)
+        headers = {"ETag": payload_etag(payload), "Retry-After": "3"}
+        if if_none_match == headers["ETag"]:
+            return Response(status_code=304, headers=headers)
+        return JSONResponse(payload, headers=headers)
+
     status_code, payload, upstream_headers = await video_service_client.get_job(
         job_id, if_none_match=if_none_match
     )
@@ -176,7 +233,10 @@ async def resume_video_job(
     session: AsyncSession = Depends(get_db),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
-    await _owned_job(session, job_id, user_id)
+    job = await _owned_job(session, job_id, user_id)
+    if is_studio_job(job_id):
+        await studio_video_service.resume(job_id)
+        return await _studio_result(session, job)
     return await video_service_client.resume(
         job_id, idempotency_key=_idempotency(idempotency_key)[:200]
     )
@@ -190,6 +250,9 @@ async def cancel_video_job(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     job = await _owned_job(session, job_id, user_id)
+    if is_studio_job(job_id):
+        await studio_video_service.cancel(job_id)
+        return await _studio_result(session, job)
     result = await video_service_client.cancel(
         job_id, idempotency_key=_idempotency(idempotency_key)[:200]
     )
@@ -215,6 +278,7 @@ async def revise_scene_asset(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     await _owned_job(session, job_id, user_id)
+    _microservice_only(job_id)
     ref_name = None
     ref_bytes = None
     ref_type = None
@@ -256,6 +320,7 @@ async def upload_scene_audio(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
     await _owned_job(session, job_id, user_id)
+    _microservice_only(job_id)
     content = await audio.read()
     if not content:
         raise AppError(code="EMPTY_AUDIO", message="Audio upload is empty.", status_code=400)
@@ -289,6 +354,7 @@ async def approve_scene(
     actor_id: str | None = Header(default=None, alias="X-Orpheus-Actor-Id"),
 ) -> dict[str, Any]:
     await _owned_job(session, job_id, user_id)
+    _microservice_only(job_id)
     return await video_service_client.approve_scene(
         job_id,
         scene_id,
@@ -310,7 +376,13 @@ async def retry_scene_video(
     session: AsyncSession = Depends(get_db),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
-    await _owned_job(session, job_id, user_id)
+    job = await _owned_job(session, job_id, user_id)
+    if is_studio_job(job_id):
+        instruction = (body or {}).get("instruction")
+        await studio_video_service.retry_scene(
+            job_id, scene_id, str(instruction) if instruction else None
+        )
+        return await _studio_result(session, job)
     return await video_service_client.retry_video(
         job_id,
         scene_id,
@@ -328,7 +400,14 @@ async def get_video_asset(
     user_id: str = Depends(get_current_user_id),
     session: AsyncSession = Depends(get_db),
 ) -> Response:
-    await _owned_job(session, job_id, user_id)
+    job = await _owned_job(session, job_id, user_id)
+    if is_studio_job(job_id):
+        content, mime_type = await studio_video_service.asset(job, asset_id, version)
+        return Response(
+            content=content,
+            media_type=mime_type,
+            headers={"Cache-Control": "private, max-age=300"},
+        )
     body, content_type, status_code, passthrough = await video_service_client.get_asset_bytes(
         job_id,
         asset_id,

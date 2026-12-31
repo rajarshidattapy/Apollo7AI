@@ -29,6 +29,9 @@ export interface MockScene {
   videoSceneId?: string | null;
   /** Backend-relative asset path or object URL for the viewer */
   previewUrl?: string | null;
+  previewKind?: "image" | "video";
+  /** Why the latest generation of this scene failed */
+  error?: string | null;
 }
 
 export interface MockAgent {

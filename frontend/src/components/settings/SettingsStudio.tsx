@@ -305,7 +305,7 @@ export function SettingsStudio() {
                   />
                 </Row>
                 <p className="mt-8 border border-arena-line-dark bg-arena-ink/60 px-4 py-3 font-mono text-[10px] uppercase tracking-[0.14em] text-arena-sepia">
-                  Provider keys stay on the Backend / Databricks secret scope —
+                  Provider keys stay on the Backend —
                   never in the browser.
                 </p>
               </div>
@@ -451,7 +451,7 @@ export function SettingsStudio() {
                 </Row>
                 <Row
                   label="Character Normalization"
-                  hint="Databricks App for identity lock — Backend proxies with a workspace token."
+                  hint="Identity lock. The Backend generates the plates with ElevenLabs."
                 >
                   <Toggle
                     label="Character Normalization"
@@ -470,10 +470,9 @@ export function SettingsStudio() {
                   </span>
                 </Row>
                 <p className="mt-8 text-sm leading-relaxed text-arena-sepia">
-                  Service tokens and provider keys never leave the Backend or
-                  Databricks secret scope. Rotate{" "}
-                  <span className="text-arena-parchment">CHARACTER_SERVICE_TOKEN</span>{" "}
-                  when Databricks OAuth expires.
+                  Provider keys never leave the Backend. Images and video need{" "}
+                  <span className="text-arena-parchment">ELEVENLABS_API_KEY</span>{" "}
+                  to be set there.
                 </p>
               </div>
             ) : null}
