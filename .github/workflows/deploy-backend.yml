@@ -9,9 +9,10 @@ on:
 permissions:
   contents: read
 
+# Render moves on to the newest commit, so stop waiting for older ones.
 concurrency:
   group: deploy-backend
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   test:
