@@ -5,8 +5,6 @@ on:
     branches: [main]
     paths:
       - "backend/**"
-      - ".github/workflows/deploy-backend.yml"
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -39,13 +37,9 @@ jobs:
       name: backend
       url: https://apollo7ai-backend.onrender.com
     steps:
-      - name: Start the Render deploy
-        env:
-          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
-        run: curl -fsS -o /dev/null -X POST "$HOOK&ref=$GITHUB_SHA"
-
-      # The old version keeps serving until the new one is healthy, so check which
-      # commit answers.
+      # Render deploys every push to main that changes backend/ through its GitHub
+      # connection. This only follows that deploy. The old version keeps serving
+      # until the new one is healthy, so check which commit answers.
       - name: Wait until this commit is live
         run: |
           for _ in $(seq 80); do
