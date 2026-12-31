@@ -24,6 +24,11 @@ def _slug(name: str) -> str:
     return cleaned or "character"
 
 
+def _output_limit(scene_count: int) -> int:
+    """Roomy for the clips a screenplay needs, but well below a runaway reply."""
+    return min(6000 + 2000 * scene_count, 24000)
+
+
 class VideoGenPromptAgent:
     name = "video_gen_prompt_agent"
 
@@ -85,6 +90,7 @@ class VideoGenPromptAgent:
             system_prompt=VIDEO_GEN_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             output_model=VideoGenPromptLLMOutput,
+            max_output_tokens=_output_limit(len(screenplay.get("scenes") or [])),
         )
         return AgentResult(
             data=parsed,
