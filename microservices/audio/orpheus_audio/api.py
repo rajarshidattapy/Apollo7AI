@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
+import imageio_ffmpeg
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -37,6 +38,10 @@ def _env_map(name: str) -> dict[str, str]:
     ):
         raise RuntimeError(f"{name} must map names to voices")
     return value
+
+
+def _ffmpeg() -> str:
+    return shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
 
 
 @dataclass(frozen=True)
@@ -180,28 +185,19 @@ class AudioRenderer:
 
     @staticmethod
     def _duration(path: Path) -> float:
-        ffprobe = shutil.which("ffprobe")
-        if not ffprobe:
-            raise RuntimeError("ffprobe is required for cinematic audio")
+        # Decoded length: imageio-ffmpeg does not include ffprobe.
         result = subprocess.run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                path.as_posix(),
-            ],
+            [_ffmpeg(), "-hide_banner", "-i", path.as_posix(), "-f", "null", "-"],
             capture_output=True,
             check=False,
             text=True,
-            timeout=30,
+            timeout=60,
         )
-        if result.returncode:
-            raise RuntimeError(result.stderr.strip() or "Audio probe failed")
-        return float(result.stdout.strip())
+        times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", result.stderr)
+        if result.returncode or not times:
+            raise RuntimeError("The generated audio duration is unavailable")
+        hours, minutes, seconds = times[-1]
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
     def _dialogue(
         self,
@@ -359,9 +355,7 @@ class AudioRenderer:
         return captions, cue_sheet
 
     def render(self, script: str, *, music: bool) -> dict[str, Any]:
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            raise RuntimeError("ffmpeg is required for cinematic audio")
+        ffmpeg = _ffmpeg()
         lines = self.parse(script)
         digest = hashlib.sha256(script.encode("utf-8")).hexdigest()[:12]
         job_id = f"audio-{digest}-{uuid.uuid4().hex[:8]}"

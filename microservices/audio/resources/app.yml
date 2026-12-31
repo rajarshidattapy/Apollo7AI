@@ -9,12 +9,6 @@ resources:
         - service_principal_name: ${var.trusted_backend_service_principal_name}
           level: CAN_USE
       resources:
-        - name: audio-assets
-          description: Governed output storage for generated audio.
-          uc_securable:
-            securable_type: VOLUME
-            securable_full_name: ${var.catalog_name}.${resources.schemas.audio_schema.name}.${resources.volumes.audio_assets.name}
-            permission: WRITE_VOLUME
         - name: elevenlabs-api-key
           description: ElevenLabs provider credential.
           secret:
@@ -26,10 +20,4 @@ resources:
           secret:
             scope: ${resources.secret_scopes.audio_secrets.name}
             key: sarvam_api_key
-            permission: READ
-        - name: audio-service-token
-          description: Shared bearer token for the trusted Orpheus backend.
-          secret:
-            scope: ${resources.secret_scopes.audio_secrets.name}
-            key: audio_service_token
             permission: READ

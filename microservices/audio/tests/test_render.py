@@ -15,8 +15,8 @@ from fastapi.testclient import TestClient
 from orpheus_audio.api import AudioRenderer, Settings, create_app
 
 pytestmark = pytest.mark.skipif(
-    not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
-    reason="ffmpeg and ffprobe are required",
+    not shutil.which("ffmpeg"),
+    reason="ffmpeg is required",
 )
 
 SCRIPT = "[SCENE 1]\nThe light returned.\nMara: We made it."

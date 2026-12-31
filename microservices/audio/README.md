@@ -20,7 +20,7 @@ is set, speech comes from Sarvam instead. That mix has no music, because music o
 comes from ElevenLabs. `SARVAM_SPEAKER_MAP_JSON` gives characters different voices;
 without it every line uses `SARVAM_SPEAKER`.
 
-The service requires `ffmpeg` and `ffprobe`. Keep `ELEVENLABS_API_KEY` and
+The service uses the system `ffmpeg`, or the one bundled with `imageio-ffmpeg`. Keep `ELEVENLABS_API_KEY` and
 `SARVAM_API_KEY` inside this service only. The Orpheus backend receives `AUDIO_SERVICE_TOKEN`, never the
 provider key.
 
@@ -41,6 +41,11 @@ databricks bundle validate --strict -t dev \
   --var app_service_principal_name=<audio-app-application-id>
 ```
 
-Store `elevenlabs_api_key`, `sarvam_api_key`, and a random `audio_service_token` in the generated
-`orpheus_audio_secrets` scope, then deploy. The backend receives only the
-internal token and the private Audio App URL.
+Store `elevenlabs_api_key` and `sarvam_api_key` in the generated
+`orpheus_audio_secrets` scope, then deploy and start the app with
+`databricks bundle run -t dev audio_app`. Restart the app after changing a secret.
+
+On Databricks, `AUDIO_SERVICE_TOKEN` stays unset. Databricks only lets identities with
+`CAN_USE` reach the app, and callers send a Databricks OAuth token in the
+`Authorization` header. Rendered files are kept on the app's own disk, because the
+backend copies them right after rendering.

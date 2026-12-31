@@ -1,0 +1,77 @@
+name: Deploy microservices
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "microservices/**"
+      - ".github/workflows/deploy-microservices.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never interrupt a running deploy. GitHub keeps only the newest waiting run,
+# so every run deploys all three services instead of only the changed ones.
+concurrency:
+  group: deploy-microservices
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        service: [character, video, audio]
+    defaults:
+      run:
+        working-directory: microservices/${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run --isolated --no-project --python 3.11 --with-editable . --with "pytest>=8.3,<9" --with "pytest-asyncio>=0.25,<1" python -m pytest tests
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATABRICKS_CLIENT_ID: ${{ vars.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: databricks/setup-cli@50445f58300e35bc0d52e91cd1831ee3c7a0e17b # v1.34.0
+        with:
+          version: 1.34.0
+
+      # No --auto-approve: a change that would delete a schema or volume fails
+      # here instead of deleting data.
+      - name: Deploy character
+        working-directory: microservices/character
+        run: |
+          databricks bundle deploy -t dev
+          databricks bundle run -t dev character_schema_bootstrap
+          databricks bundle run -t dev character_app
+
+      # Video calls the character app, so it goes second.
+      - name: Deploy video
+        working-directory: microservices/video
+        run: |
+          databricks bundle deploy -t dev
+          databricks bundle run -t dev video_schema_bootstrap
+          databricks bundle run -t dev video_app
+
+      # Audio is independent: deploy it even if character or video failed.
+      - name: Deploy audio
+        if: ${{ !cancelled() }}
+        working-directory: microservices/audio
+        run: |
+          databricks bundle deploy -t dev
+          databricks bundle run -t dev audio_app

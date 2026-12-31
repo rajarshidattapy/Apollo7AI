@@ -3,6 +3,9 @@ resources:
     video_preprocessing:
       name: "[${bundle.target}] Orpheus video preprocessing"
       description: Validate, enrich, snapshot characters, and generate scene anchors.
+      permissions:
+        - service_principal_name: ${resources.apps.video_app.service_principal_client_id}
+          level: CAN_MANAGE_RUN
       run_as:
         service_principal_name: ${var.worker_service_principal_name}
       max_concurrent_runs: 2
@@ -76,6 +79,9 @@ resources:
     video_scene_generation:
       name: "[${bundle.target}] Orpheus approved scene video"
       description: Generate provider clips, run critic, and publish one scene.
+      permissions:
+        - service_principal_name: ${resources.apps.video_app.service_principal_client_id}
+          level: CAN_MANAGE_RUN
       run_as:
         service_principal_name: ${var.worker_service_principal_name}
       max_concurrent_runs: 4
@@ -143,6 +149,9 @@ resources:
     video_project_assembly:
       name: "[${bundle.target}] Orpheus project video assembly"
       description: Assemble critic-approved scene MP4s and write final manifest.
+      permissions:
+        - service_principal_name: ${resources.apps.video_app.service_principal_client_id}
+          level: CAN_MANAGE_RUN
       run_as:
         service_principal_name: ${var.worker_service_principal_name}
       max_concurrent_runs: 2

@@ -65,14 +65,28 @@ variables:
     default: UNPAUSED
 
 targets:
+  # Deployed by GitHub Actions as orpheus-deployer, which owns everything here.
   dev:
     default: true
-    mode: development
     workspace:
-      host: https://dbc-57c280f1-cc03.cloud.databricks.com
+      host: https://dbc-a559fad7-7664.cloud.databricks.com
+      root_path: /Workspace/Users/${var.deployment_service_principal_name}/.bundle/${bundle.name}/${bundle.target}
+    # The jobs run as the worker, which must read the wheel in the bundle folder.
+    permissions:
+      - service_principal_name: ${var.deployment_service_principal_name}
+        level: CAN_MANAGE
+      - service_principal_name: ${var.worker_service_principal_name}
+        level: CAN_VIEW
     variables:
       catalog_name: orpheus_ai_dev
       app_name: orpheus-video-dev
+      trusted_backend_service_principal_name: 15157a8d-6953-4b94-9c31-372b054e5f05
+      deployment_service_principal_name: 4750f7a8-4238-438a-a676-3460b3d680d4
+      worker_service_principal_name: 7f3451fd-ef2a-4125-8c8d-9457ee6ccaf6
+      warehouse_id: e23240e61256c901
+      app_service_principal_name: 563b2ad4-d719-45f2-bd40-f1aa6d15b8a8
+      character_service_url: https://orpheus-character-dev-7474657240663242.aws.databricksapps.com
+      provider_proxy_url: https://orpheus-video-dev-7474657240663242.aws.databricksapps.com
       character_app_name: orpheus-character-dev
       provider_proxy_app_name: orpheus-video-dev
       reconciliation_pause_status: PAUSED

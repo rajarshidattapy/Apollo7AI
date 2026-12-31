@@ -3,6 +3,9 @@ resources:
     character_generation:
       name: "[${bundle.target}] Orpheus character generation"
       description: Normalize one character and create an eight-angle grid.
+      permissions:
+        - service_principal_name: ${resources.apps.character_app.service_principal_client_id}
+          level: CAN_MANAGE_RUN
       run_as:
         service_principal_name: ${var.worker_service_principal_name}
       max_concurrent_runs: 2

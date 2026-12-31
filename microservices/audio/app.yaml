@@ -10,10 +10,11 @@ env:
     valueFrom: elevenlabs-api-key
   - name: SARVAM_API_KEY
     valueFrom: sarvam-api-key
-  - name: AUDIO_SERVICE_TOKEN
-    valueFrom: audio-service-token
+  # AUDIO_SERVICE_TOKEN stays unset: Databricks checks who may call the app, and
+  # it uses the same Authorization header.
+  # The backend copies each file right after rendering, so app disk is enough.
   - name: AUDIO_VOLUME_PATH
-    valueFrom: audio-assets
+    value: /tmp/orpheus-audio
   - name: ELEVENLABS_DIALOGUE_MODEL
     value: eleven_v3
   - name: ELEVENLABS_MUSIC_MODEL
