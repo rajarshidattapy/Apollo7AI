@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from .config import DEFAULT_PLANNER_MODEL, DEFAULT_TRANSCRIPTION_MODEL
+from .elevenlabs_flows import DEFAULT_IMAGE_MODEL, DEFAULT_VIDEO_MODEL
 from .models import (
     ApprovalRecord,
     ApproveSceneRequest,
@@ -80,10 +82,10 @@ class VideoWorkflowService:
         self.prompt_version = prompt_version
         self.video_durations = video_durations
         self.model_versions = model_versions or {
-            "planner": "gpt-5.6",
-            "image": "gpt-image-2",
-            "transcription": "gpt-4o-transcribe",
-            "video": "sora-2-pro",
+            "planner": DEFAULT_PLANNER_MODEL,
+            "image": DEFAULT_IMAGE_MODEL,
+            "transcription": DEFAULT_TRANSCRIPTION_MODEL,
+            "video": DEFAULT_VIDEO_MODEL,
         }
         self.state_observer = state_observer
         self._global_lock = threading.RLock()

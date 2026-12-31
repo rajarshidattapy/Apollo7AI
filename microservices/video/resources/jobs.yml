@@ -64,6 +64,8 @@ resources:
               - ${resources.secret_scopes.video_secrets.name}
               - --worker-token-key
               - worker_proxy_token
+              - --video-model
+              - ${var.video_model}
       environments:
         - environment_key: video_environment
           spec:
@@ -127,6 +129,8 @@ resources:
               - ${resources.secret_scopes.video_secrets.name}
               - --worker-token-key
               - worker_proxy_token
+              - --video-model
+              - ${var.video_model}
               - --assembly-job-id
               - ${resources.jobs.video_project_assembly.id}
       environments:
@@ -182,6 +186,8 @@ resources:
               - ${resources.secret_scopes.video_secrets.name}
               - --worker-token-key
               - worker_proxy_token
+              - --video-model
+              - ${var.video_model}
       environments:
         - environment_key: video_environment
           spec:

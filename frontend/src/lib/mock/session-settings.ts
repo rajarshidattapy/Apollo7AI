@@ -29,7 +29,7 @@ export interface StudioSettings {
 }
 
 export const DEFAULT_SETTINGS: StudioSettings = {
-  imageModel: "gpt-image-2-2026-04-21",
+  imageModel: "gemini-3-pro-image",
   directorModel: "Director default",
   notifyProductionComplete: true,
   notifyExportComplete: true,

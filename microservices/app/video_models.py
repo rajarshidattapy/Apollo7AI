@@ -4,13 +4,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-ProviderName = Literal["auto", "gemini_omni", "veo"]
+ProviderName = Literal["auto", "elevenlabs"]
 AspectRatio = Literal["16:9", "9:16"]
 Resolution = Literal["720p", "1080p", "4k"]
 
 
 class MediaAsset(BaseModel):
-    """A resolvable local, HTTP(S), Gemini Files, or GCS media asset."""
+    """A resolvable local or HTTP(S) media asset."""
 
     asset_id: str = Field(..., min_length=1)
     uri: str = Field(..., min_length=1)
@@ -226,7 +226,7 @@ class PlanningPromptResponse(BaseModel):
 
 class CompiledShot(BaseModel):
     shot_id: str
-    provider: Literal["gemini_omni", "veo"]
+    provider: Literal["elevenlabs"]
     model: str
     provider_duration_seconds: int
     start_keyframe_prompt: str

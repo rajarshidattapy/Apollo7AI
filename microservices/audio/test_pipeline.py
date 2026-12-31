@@ -303,6 +303,26 @@ def main() -> None:
             p.tts("hello", "voiceB", {"speed": 1.0})  # same line, new voice = re-render
             p.tts("hello", "voiceA", {"speed": 0.9})  # same voice, new prosody = re-render
             assert len(calls) == 3, calls
+
+            # --- ElevenLabs down: the line is still voiced, by Sarvam, and cached ---
+            spoken = []
+
+            def fake_sarvam(text, **kw):
+                spoken.append((text, kw["pace"]))
+                return tone(300)
+
+            def failing_post(url, **kw):
+                raise RuntimeError("no credits")
+
+            p.httpx.post, p.TTS_RETRIES, retries = failing_post, 0, p.TTS_RETRIES
+            p.sarvam.synthesize_pcm, real_sarvam = fake_sarvam, p.sarvam.synthesize_pcm
+            p.SARVAM_KEY, sarvam_key = "test-key", p.SARVAM_KEY
+            try:
+                for _ in range(2):
+                    assert p.tts("[sad] goodbye", "voiceA", {"speed": 0.9}) == tone(300)
+                assert spoken == [("goodbye", 0.9)], spoken
+            finally:
+                p.sarvam.synthesize_pcm, p.TTS_RETRIES, p.SARVAM_KEY = real_sarvam, retries, sarvam_key
         finally:
             p.httpx.post, p.CACHE = real_post, real_cache
 

@@ -21,32 +21,28 @@ env:
     valueFrom: analytics-warehouse
   - name: OPENAI_API_KEY
     valueFrom: openai-api-key
-  - name: GEMINI_API_KEY
-    valueFrom: gemini-api-key
+  - name: ELEVENLABS_API_KEY
+    valueFrom: elevenlabs-api-key
   - name: WORKER_PROXY_TOKEN
     valueFrom: worker-proxy-token
   - name: CHARACTER_SERVICE_URL
     value: https://orpheus-character-dev-7474659656753739.aws.databricksapps.com
   - name: CHARACTER_SERVICE_APP_NAME
     valueFrom: character-service
-  - name: OPENAI_PLANNER_MODEL
+  # Any OpenAI-compatible provider. The model must accept image input.
+  - name: OPENAI_BASE_URL
+    value: https://api.openai.com/v1
+  - name: OPENAI_MODEL
     value: gpt-5.6
-  - name: OPENAI_IMAGE_MODEL
-    value: gpt-image-2
-  - name: OPENAI_TRANSCRIPTION_MODEL
-    value: gpt-4o-transcribe
-  - name: VIDEO_GENERATION_PROVIDER
-    value: sora
-  - name: OPENAI_VIDEO_MODEL
-    value: sora-2-pro
-  - name: OPENAI_VIDEO_SIZE
-    value: 1920x1080
-  # Sora currently rejects input images containing human faces. Enable only
-  # for productions whose approved first frames are non-human.
-  - name: OPENAI_VIDEO_USE_INPUT_REFERENCE
-    value: "false"
-  - name: GEMINI_VIDEO_MODEL
-    value: veo-3.1-generate-preview
+  - name: ELEVENLABS_IMAGE_MODEL
+    value: gemini-3-pro-image
+  # Keep in step with the video_model bundle variable, which the workers use.
+  - name: ELEVENLABS_VIDEO_MODEL
+    value: veo-3.1-fast-generate-001
+  - name: ELEVENLABS_VIDEO_RESOLUTION
+    value: 1080p
+  - name: ELEVENLABS_TRANSCRIPTION_MODEL
+    value: scribe_v2
   - name: VIDEO_PROMPT_VERSION
     value: video-workflow-v1
   - name: OTEL_TRACES_SAMPLER

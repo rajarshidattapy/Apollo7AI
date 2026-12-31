@@ -15,8 +15,13 @@ set +a
 orpheus-audio
 ```
 
-The service requires `ffmpeg` and `ffprobe`. Keep `ELEVENLABS_API_KEY` inside
-this service only. The Orpheus backend receives `AUDIO_SERVICE_TOKEN`, never the
+ElevenLabs is always tried first. When it has no key or fails and `SARVAM_API_KEY`
+is set, speech comes from Sarvam instead. That mix has no music, because music only
+comes from ElevenLabs. `SARVAM_SPEAKER_MAP_JSON` gives characters different voices;
+without it every line uses `SARVAM_SPEAKER`.
+
+The service requires `ffmpeg` and `ffprobe`. Keep `ELEVENLABS_API_KEY` and
+`SARVAM_API_KEY` inside this service only. The Orpheus backend receives `AUDIO_SERVICE_TOKEN`, never the
 provider key.
 
 `ELEVENLABS_VOICE_MAP_JSON` is the production voice lock. Map approved fictional
@@ -36,6 +41,6 @@ databricks bundle validate --strict -t dev \
   --var app_service_principal_name=<audio-app-application-id>
 ```
 
-Store `elevenlabs_api_key` and a random `audio_service_token` in the generated
+Store `elevenlabs_api_key`, `sarvam_api_key`, and a random `audio_service_token` in the generated
 `orpheus_audio_secrets` scope, then deploy. The backend receives only the
 internal token and the private Audio App URL.

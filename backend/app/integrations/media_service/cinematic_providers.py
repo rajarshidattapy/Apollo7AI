@@ -6,6 +6,9 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings, settings
 from app.domain.production import GenerationPurpose, ShotSpec
+from app.integrations.media_service.elevenlabs_flows import video_durations
+
+VIDEO_PROVIDER_ID = "elevenlabs_video"
 
 
 class ProviderCapability(BaseModel):
@@ -38,13 +41,15 @@ class CinematicProviderRegistry:
         self.settings = runtime
 
     def capabilities(self) -> list[ProviderCapability]:
-        configured = bool(self.settings.openai_api_key)
-        missing = [] if configured else ["OPENAI_API_KEY"]
+        llm = bool(self.settings.openai_api_key)
+        elevenlabs = bool(self.settings.elevenlabs_api_key)
+        sarvam = bool(self.settings.sarvam_api_key)
+        elevenlabs_missing = [] if elevenlabs else ["ELEVENLABS_API_KEY"]
         return [
             ProviderCapability(
-                provider_id="openai_director",
-                display_name="OpenAI structured director",
-                configured=configured,
+                provider_id="llm_director",
+                display_name=f"Structured director ({self.settings.reasoning_model})",
+                configured=llm,
                 input_modalities=["text"],
                 supports_human_references=False,
                 cost_class="standard",
@@ -52,51 +57,62 @@ class CinematicProviderRegistry:
                     "Story development, timed screenplay, production design, "
                     "and continuity contracts."
                 ),
-                missing_resources=missing,
+                missing_resources=[] if llm else ["OPENAI_API_KEY"],
             ),
             ProviderCapability(
-                provider_id="gpt_image_2",
-                display_name="GPT Image 2",
-                configured=configured,
+                provider_id="elevenlabs_image",
+                display_name=(
+                    f"ElevenLabs image ({self.settings.elevenlabs_image_model})"
+                ),
+                configured=elevenlabs,
                 input_modalities=["text", "image"],
                 supports_human_references=True,
-                max_image_references=12,
-                supported_resolutions=["draft", "high"],
+                max_image_references=10,
+                supported_resolutions=["1K", "2K", "4K"],
                 cost_class="standard",
                 role="Identity portraits, world assets, props, edits, and keyframes.",
-                missing_resources=missing,
+                missing_resources=elevenlabs_missing,
             ),
             ProviderCapability(
-                provider_id="sora_2_pro",
-                display_name="Sora 2 Pro",
-                configured=configured,
+                provider_id=VIDEO_PROVIDER_ID,
+                display_name=(
+                    f"ElevenLabs video ({self.settings.elevenlabs_video_model})"
+                ),
+                configured=elevenlabs,
                 input_modalities=["text"],
                 supports_human_references=False,
-                max_image_references=0,
-                supports_first_frame=False,
-                supports_last_frame=False,
                 supports_native_audio=True,
-                supported_durations=[4, 8, 12, 16, 20],
+                supported_durations=sorted(
+                    video_durations(self.settings.elevenlabs_video_model)
+                ),
                 supported_resolutions=["720p", "1080p"],
                 cost_class="premium",
-                role=(
-                    "First-frame cinematic motion with synchronized native "
-                    "audio through the OpenAI Videos API."
-                ),
-                missing_resources=missing,
+                role="Cinematic motion with synchronized native audio.",
+                missing_resources=elevenlabs_missing,
             ),
             ProviderCapability(
-                provider_id="openai_tts",
-                display_name="OpenAI text to speech",
-                configured=configured,
+                provider_id="elevenlabs_tts",
+                display_name="ElevenLabs text to dialogue",
+                configured=elevenlabs,
                 input_modalities=["text"],
                 supports_human_references=False,
                 supports_native_audio=True,
                 supported_durations=list(range(1, 301)),
-                supported_resolutions=[],
                 cost_class="standard",
-                role="Narration and character performances through OpenAI speech.",
-                missing_resources=missing,
+                role="Narration and character performances.",
+                missing_resources=elevenlabs_missing,
+            ),
+            ProviderCapability(
+                provider_id="sarvam_tts",
+                display_name="Sarvam text to speech (fallback)",
+                configured=sarvam,
+                input_modalities=["text"],
+                supports_human_references=False,
+                supports_native_audio=True,
+                supported_durations=list(range(1, 301)),
+                cost_class="standard",
+                role="Speech when ElevenLabs is unavailable.",
+                missing_resources=[] if sarvam else ["SARVAM_API_KEY"],
             ),
         ]
 
@@ -107,23 +123,16 @@ class CinematicProviderRegistry:
         *,
         requires_audio_reference: bool = False,
     ) -> ProviderRoute:
-        if self.settings.cinematic_media_mode != "openai":
-            raise RuntimeError(
-                "Only CINEMATIC_MEDIA_MODE=openai is supported."
-            )
-        capability = next(
-            item for item in self.capabilities() if item.provider_id == "sora_2_pro"
-        )
+        if self.settings.cinematic_media_mode != "elevenlabs":
+            raise RuntimeError("Only CINEMATIC_MEDIA_MODE=elevenlabs is supported.")
         if requires_audio_reference:
-            raise RuntimeError(
-                "OpenAI-only mode does not support audio-reference conditioning."
-            )
-        if not capability.configured:
-            raise RuntimeError("OPENAI_API_KEY is required for Sora video generation.")
+            raise RuntimeError("Audio-reference conditioning is not supported.")
+        if not self.settings.elevenlabs_api_key:
+            raise RuntimeError("ELEVENLABS_API_KEY is required for video generation.")
         return ProviderRoute(
-            provider_id="sora_2_pro",
+            provider_id=VIDEO_PROVIDER_ID,
             purpose=purpose,
-            reason="The shot is routed directly to the OpenAI Videos API.",
+            reason="The shot is routed to the ElevenLabs video API.",
         )
 
 

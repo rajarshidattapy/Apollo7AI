@@ -13,14 +13,16 @@ from pathlib import Path
 from typing import Any
 
 from .costs import summarize_costs
-from .imaging import GRID_ORDER, assemble_grid
-from .models import utc_now_iso
-from .openai_images import (
+from .image_generator import (
+    IMAGE_RESOLUTION,
+    ElevenLabsImageClient,
     GenerationFailed,
-    OpenAIImageGenerator,
+    ImageGenerator,
     local_event,
 )
-from .openai_proxy import DatabricksAppImageProxy
+from .image_proxy import DatabricksAppImageProxy
+from .imaging import GRID_ORDER, assemble_grid
+from .models import utc_now_iso
 from .prompts import NORMALIZATION_PROMPT, angle_prompt
 from .storage import (
     JobPaths,
@@ -60,8 +62,8 @@ def _load_secret(scope: str, key: str) -> str:
         return base64.b64decode(encoded).decode("utf-8").strip()
 
 
-def _load_openai_key(scope: str, key: str) -> str:
-    direct = os.getenv("OPENAI_API_KEY", "").strip()
+def _load_elevenlabs_key(scope: str, key: str) -> str:
+    direct = os.getenv("ELEVENLABS_API_KEY", "").strip()
     return direct or _load_secret(scope, key)
 
 
@@ -88,15 +90,14 @@ class CharacterWorker:
                     getattr(args, "proxy_token_key", "worker_proxy_token"),
                 ),
             )
-            self.generator = OpenAIImageGenerator(
-                api_key="proxied-through-databricks-app",
-                model=args.model,
-                attempts=args.attempts,
-                client=proxy,
+            self.generator = ImageGenerator(
+                client=proxy, model=args.model, attempts=args.attempts
             )
         else:
-            self.generator = OpenAIImageGenerator(
-                api_key=_load_openai_key(args.secret_scope, args.secret_key),
+            self.generator = ImageGenerator(
+                client=ElevenLabsImageClient(
+                    _load_elevenlabs_key(args.secret_scope, args.secret_key)
+                ),
                 model=args.model,
                 attempts=args.attempts,
             )
@@ -137,7 +138,7 @@ class CharacterWorker:
             "completed_at": completed_at,
             "deleted_at": None,
             "model": self.args.model,
-            "quality": "medium",
+            "quality": IMAGE_RESOLUTION,
             "prompt_version": self.args.prompt_version,
             "source_sha256": self.request["source_sha256"],
             "job_root": self.paths.root.as_posix(),
@@ -303,7 +304,7 @@ class CharacterWorker:
                     "updated_at": completed_at,
                     "completed_at": completed_at,
                     "model": self.args.model,
-                    "quality": "medium",
+                    "quality": IMAGE_RESOLUTION,
                     "prompt_version": self.args.prompt_version,
                     "missing_angles": missing_angles,
                     "angle_errors": angle_errors,
@@ -345,7 +346,7 @@ class CharacterWorker:
                 "updated_at": completed_at,
                 "completed_at": completed_at,
                 "model": self.args.model,
-                "quality": "medium",
+                "quality": IMAGE_RESOLUTION,
                 "prompt_version": self.args.prompt_version,
                 "missing_angles": [],
                 "assets": {"source": asset_metadata(self.paths.source)},

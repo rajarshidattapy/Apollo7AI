@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Iterable
 
+from app.config import settings
+from app.services.elevenlabs_flows import video_durations
 from app.video_models import (
     CharacterBlocking,
     CharacterDefinition,
@@ -30,7 +31,7 @@ Rules:
 1. Preserve every exact dialogue line and speaker. Never paraphrase final dialogue.
 2. Split the scene into simple, independently generatable, single continuous shots.
    Each shot has one primary action, one camera move at most, and no hidden cuts.
-3. Prefer 4, 6, or 8 second shots when Veo may be used. Never put more speech or
+3. Prefer 4, 6, or 8 second shots, the clip lengths Veo generates. Never put more speech or
    action into a shot than can naturally occur in its duration.
 4. Use stable character_id and location_id values from the project bible. Do not
    invent visual traits that conflict with canonical definitions.
@@ -70,8 +71,8 @@ SOURCE SCREENPLAY SCENE
 FINAL AUDIO CUES
 {cues_json if request.audio_cues else "No rendered timing cues supplied. Estimate conservatively and flag no facts."}
 
-TARGET PROVIDER
-{request.provider}
+TARGET VIDEO MODEL
+{settings.elevenlabs_video_model}
 
 Create one SceneSpec. The sequence number, scene title, narrative purpose, emotional
 arc, exact dialogue, character identities, and story causality must stay faithful to
@@ -99,7 +100,6 @@ def compile_scene(request: CompileSceneRequest) -> CompiledScene:
             project=project,
             scene=scene,
             shot=shot,
-            requested_provider=request.provider,
             requested_model=request.model,
         )
         for shot in scene.shots
@@ -213,19 +213,20 @@ def _compile_shot(
     project: ProjectBible,
     scene: SceneSpec,
     shot: ShotSpec,
-    requested_provider: str,
     requested_model: str | None,
 ) -> CompiledShot:
-    provider = _select_provider(requested_provider, shot)
-    model = requested_model or (
-        "gemini-omni-flash-preview"
-        if provider == "gemini_omni"
-        else "veo-3.1-generate-preview"
+    model = requested_model or settings.elevenlabs_video_model
+    warnings = _shot_warnings(project, shot)
+    keyframe_reference_assets = _reference_assets(project, shot)
+    # Frames and reference images cannot be combined in one request.
+    reference_assets = (
+        [] if shot.start_frame or shot.end_frame else keyframe_reference_assets
     )
-    warnings = _shot_warnings(project, shot, provider)
-    provider_duration = _provider_duration(project, shot, provider)
-    reference_assets = _reference_assets(project, shot, provider)
-    keyframe_reference_assets = _reference_assets(project, shot, "gemini_omni")
+    if model.startswith("veo-"):
+        reference_assets = reference_assets[:3]
+    provider_duration = _provider_duration(
+        shot, model, has_references=bool(reference_assets)
+    )
 
     start_prompt = _keyframe_prompt(project, scene, shot, frame="start")
     end_prompt = (
@@ -238,7 +239,6 @@ def _compile_shot(
     provider_request, media_manifest = _provider_request(
         project=project,
         shot=shot,
-        provider=provider,
         model=model,
         duration=provider_duration,
         video_prompt=video_prompt,
@@ -249,7 +249,7 @@ def _compile_shot(
 
     return CompiledShot(
         shot_id=shot.shot_id,
-        provider=provider,
+        provider="elevenlabs",
         model=model,
         provider_duration_seconds=provider_duration,
         start_keyframe_prompt=start_prompt,
@@ -267,37 +267,20 @@ def _compile_shot(
     )
 
 
-def _select_provider(requested: str, shot: ShotSpec) -> str:
-    if requested == "auto":
-        return "veo" if shot.end_frame is not None else "gemini_omni"
-    if requested == "gemini_omni" and shot.end_frame is not None:
-        raise ValueError(
-            f"{shot.shot_id}: Gemini Omni Flash does not currently support last-frame "
-            "interpolation; use provider='auto' or provider='veo'"
-        )
-    return requested
-
-
-def _provider_duration(project: ProjectBible, shot: ShotSpec, provider: str) -> int:
-    if provider == "gemini_omni":
-        return max(3, min(10, math.ceil(shot.duration_seconds)))
-    if shot.duration_seconds > 8:
-        raise ValueError(
-            f"{shot.shot_id}: Veo shots cannot exceed 8 seconds; split this shot"
-        )
-
-    has_reference_mode = shot.start_frame is None and bool(
-        _reference_assets(project, shot, "veo")
-    )
-    if has_reference_mode or project.resolution in {"1080p", "4k"}:
-        return 8
-    for duration in (4, 6, 8):
+def _provider_duration(shot: ShotSpec, model: str, *, has_references: bool) -> int:
+    supported = sorted(video_durations(model))
+    if has_references and model.startswith("veo-"):
+        supported = [8]  # Veo only takes reference images at 8 seconds.
+    for duration in supported:
         if shot.duration_seconds <= duration:
             return duration
-    return 8
+    raise ValueError(
+        f"{shot.shot_id}: {model} shots cannot exceed {supported[-1]} seconds; "
+        "split this shot"
+    )
 
 
-def _shot_warnings(project: ProjectBible, shot: ShotSpec, provider: str) -> list[str]:
+def _shot_warnings(project: ProjectBible, shot: ShotSpec) -> list[str]:
     warnings: list[str] = []
     if len(shot.character_ids) > 2:
         warnings.append(
@@ -316,7 +299,7 @@ def _shot_warnings(project: ProjectBible, shot: ShotSpec, provider: str) -> list
         )
     if shot.audio and shot.audio.asset:
         warnings.append(
-            f"{provider} does not currently consume the uploaded audio asset as a "
+            "The video model does not currently consume the uploaded audio asset as a "
             "reliable generation condition; timed beats drive the performance and "
             "the supplied track is applied in post-production."
         )
@@ -338,7 +321,6 @@ def _shot_warnings(project: ProjectBible, shot: ShotSpec, provider: str) -> list
 def _reference_assets(
     project: ProjectBible,
     shot: ShotSpec,
-    provider: str,
 ) -> list[MediaAsset]:
     candidates: list[MediaAsset] = []
     for character_id in shot.character_ids:
@@ -346,7 +328,7 @@ def _reference_assets(
     location = _location(project, shot.location_id)
     candidates.extend(location.reference_images[:1])
     unique = _unique_assets(candidates)
-    return unique[: (3 if provider == "veo" else 6)]
+    return unique[:6]
 
 
 def _unique_assets(assets: Iterable[MediaAsset]) -> list[MediaAsset]:
@@ -516,85 +498,36 @@ def _provider_request(
     *,
     project: ProjectBible,
     shot: ShotSpec,
-    provider: str,
     model: str,
     duration: int,
     video_prompt: str,
     negative_prompt: str,
     reference_assets: list[MediaAsset],
 ) -> tuple[dict, list[dict]]:
+    """Return the video_request() arguments, with assets as unresolved pointers."""
     manifest: list[dict] = []
-    if provider == "gemini_omni":
-        image_index = 1
-        declarations: list[str] = []
-        inputs: list[dict] = []
-        if shot.start_frame:
-            inputs.append(_asset_input(shot.start_frame, role="first_frame"))
-            manifest.append(_manifest_item(shot.start_frame, role="first_frame"))
-            declarations.append(f"[# Sources <FIRST_FRAME>@Image{image_index}]")
-            image_index += 1
-        for reference_index, asset in enumerate(reference_assets):
-            inputs.append(_asset_input(asset, role=f"reference_{reference_index}"))
-            manifest.append(_manifest_item(asset, role=f"reference_{reference_index}"))
-            declarations.append(
-                f"[# References <IMAGE_REF_{reference_index}>@Image{image_index}]"
-            )
-            image_index += 1
-        prompt = " ".join(declarations + [video_prompt])
-        if negative_prompt:
-            prompt += f"\nDo not include: {negative_prompt}."
-        inputs.append({"type": "text", "text": prompt})
-        task = (
-            "image_to_video"
-            if shot.start_frame
-            else ("reference_to_video" if reference_assets else "text_to_video")
-        )
-        return (
-            {
-                "api": "interactions.create",
-                "model": model,
-                "input": inputs,
-                "generation_config": {"video_config": {"task": task}},
-                "response_format": {
-                    "type": "video",
-                    "aspect_ratio": project.aspect_ratio,
-                    "duration": f"{duration}s",
-                    "delivery": "inline",
-                },
-            },
-            manifest,
-        )
-
-    config: dict = {
-        "aspect_ratio": project.aspect_ratio,
-        "resolution": project.resolution,
-        "duration_seconds": duration,
-        "negative_prompt": negative_prompt,
-        "number_of_videos": 1,
-        "person_generation": "allow_adult",
-    }
     request: dict = {
-        "api": "models.generate_videos",
         "model": model,
         "prompt": video_prompt,
-        "config": config,
+        "duration_seconds": duration,
+        "negative_prompt": negative_prompt,
+        "aspect_ratio": project.aspect_ratio,
+        "resolution": project.resolution,
     }
     if shot.seed is not None:
-        config["seed"] = shot.seed
-    if shot.start_frame:
-        request["image"] = _asset_pointer(shot.start_frame)
-        manifest.append(_manifest_item(shot.start_frame, role="first_frame"))
-        if shot.end_frame:
-            config["last_frame"] = _asset_pointer(shot.end_frame)
-            manifest.append(_manifest_item(shot.end_frame, role="last_frame"))
-    elif reference_assets:
-        config["reference_images"] = [
-            {"image": _asset_pointer(asset), "reference_type": "asset"}
-            for asset in reference_assets[:3]
-        ]
+        request["seed"] = shot.seed
+    for field, frame in (
+        ("start_frame", shot.start_frame),
+        ("end_frame", shot.end_frame),
+    ):
+        if frame:
+            request[field] = _asset_pointer(frame)
+            manifest.append(_manifest_item(frame, role=field))
+    if reference_assets:
+        request["references"] = [_asset_pointer(asset) for asset in reference_assets]
         manifest.extend(
             _manifest_item(asset, role=f"reference_{index}")
-            for index, asset in enumerate(reference_assets[:3])
+            for index, asset in enumerate(reference_assets)
         )
     return request, manifest
 
@@ -655,14 +588,6 @@ def _asset_pointer(asset: MediaAsset) -> dict:
         "asset_id": asset.asset_id,
         "uri": asset.uri,
         "mime_type": asset.mime_type,
-    }
-
-
-def _asset_input(asset: MediaAsset, *, role: str) -> dict:
-    return {
-        "type": "image",
-        "asset": _asset_pointer(asset),
-        "role": role,
     }
 
 

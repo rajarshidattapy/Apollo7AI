@@ -1,7 +1,7 @@
-"""Render the usable two-scene excerpt of The Midnight Melody with Veo 3.1.
+"""Render the usable two-scene excerpt of The Midnight Melody with ElevenLabs.
 
 Run from microservices:
-    GEMINI_API_KEY=... python render_midnight_melody.py
+    ELEVENLABS_API_KEY=... python render_midnight_melody.py
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from app.services.gemini_media import GeminiMediaClient
+from app.services.elevenlabs_media import ElevenLabsMediaClient
 from app.services.scene_pipeline import compile_scene
 from app.video_models import CompiledScene, CompileSceneRequest
 
@@ -185,8 +185,8 @@ def maya_scene(project: dict) -> CompileSceneRequest:
     return CompileSceneRequest.model_validate(
         {
             "project": project,
-            "provider": "veo",
-            "model": "veo-3.1-generate-preview",
+            "provider": "elevenlabs",
+            "model": "veo-3.1-generate-001",
             "scene": {
                 "scene_id": "scene-001",
                 "sequence_number": 1,
@@ -355,8 +355,8 @@ def arjun_scene(project: dict) -> CompileSceneRequest:
     return CompileSceneRequest.model_validate(
         {
             "project": project,
-            "provider": "veo",
-            "model": "veo-3.1-generate-preview",
+            "provider": "elevenlabs",
+            "model": "veo-3.1-generate-001",
             "scene": {
                 "scene_id": "scene-002",
                 "sequence_number": 2,
@@ -522,20 +522,18 @@ def anonymize_provider_prompt(scene: CompiledScene) -> CompiledScene:
             + shot.video_prompt
         )
         shot.provider_request["prompt"] = shot.video_prompt
-        shot.provider_request["config"]["negative_prompt"] = shot.negative_prompt
+        shot.provider_request["negative_prompt"] = shot.negative_prompt
     return scene
 
 
-def render(api_key: str) -> Path:
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY is required")
+def render() -> Path:
+    client = ElevenLabsMediaClient()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     project = project_bible()
     requests = [maya_scene(project), arjun_scene(project)]
     compiled: list[CompiledScene] = [
         anonymize_provider_prompt(compile_scene(request)) for request in requests
     ]
-    client = GeminiMediaClient(api_key)
     shot_paths: list[Path] = []
     for scene in compiled:
         (OUTPUT / f"{scene.scene_id}-compiled.json").write_text(
@@ -552,7 +550,4 @@ def render(api_key: str) -> Path:
 
 
 if __name__ == "__main__":
-    import os
-
-    path = render(os.environ.get("GEMINI_API_KEY", ""))
-    print(path)
+    print(render())

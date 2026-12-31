@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from orpheus_video.adapters import StaticCharacterGateway
@@ -40,15 +41,10 @@ def settings(tmp_path: Path) -> Settings:
         character_service_url="",
         character_service_app_name="",
         openai_model="gpt-5.6",
-        openai_image_model="gpt-image-2",
-        transcription_model="gpt-4o-transcribe",
-        gemini_video_model="veo-3.1-generate-preview",
+        image_model="gemini-3-pro-image",
+        video_model="veo-3.1-fast-generate-001",
+        transcription_model="scribe_v2",
         prompt_version="video-workflow-v1",
-        openai_secret_scope="scope",
-        openai_secret_key="openai",
-        gemini_secret_scope="scope",
-        gemini_secret_key="gemini",
-        worker_proxy_token_key="worker_proxy_token",
     )
 
 
@@ -227,6 +223,24 @@ def test_provider_proxy_rejects_missing_worker_token(tmp_path: Path) -> None:
         )
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "provider_proxy_access_denied"
+
+
+def test_provider_proxy_reports_a_missing_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WORKER_PROXY_TOKEN", "worker-token")
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    client, _, _ = harness(tmp_path)
+    with client:
+        response = client.post(
+            "/api/internal/providers/openai/image",
+            data={"prompt": "A lighthouse"},
+            headers={"X-Orpheus-Worker-Token": "worker-token"},
+        )
+    assert response.status_code == 503
+    assert response.json()["error"]["message"] == (
+        "ELEVENLABS_API_KEY is not configured."
+    )
 
 
 def test_approval_requires_forwarded_actor_identity(tmp_path: Path) -> None:

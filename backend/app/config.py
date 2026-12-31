@@ -52,16 +52,39 @@ class Settings(BaseSettings):
 
     redis_url: str = "redis://localhost:6379/0"
 
+    # --- LLM: any OpenAI-compatible API (script writing, director, analysis) ---
+    openai_base_url: str = Field(
+        default="https://api.openai.com/v1",
+        validation_alias=AliasChoices(
+            "OPENAI_BASE_URL", "OPENAI_API_BASE_URL", "openai_base_url"
+        ),
+    )
     openai_api_key: str | None = None
-    # Director / continuity / multimodal reasoning (stronger than screenplay drafting)
-    openai_reasoning_model: str = "gpt-5.5"
-    openai_screenplay_model: str = "gpt-4o"
-    openai_transcription_model: str = "whisper-1"
-    openai_image_model: str = "gpt-image-2"
-    openai_video_model: str = "sora-2-pro"
-    openai_tts_model: str = "gpt-4o-mini-tts"
-    openai_tts_voice: str = "marin"
-    openai_api_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-5.5"
+    # Optional: use a different model for one job. Empty means OPENAI_MODEL.
+    openai_reasoning_model: str | None = None
+    openai_screenplay_model: str | None = None
+
+    # --- ElevenLabs: images, video and speech ---
+    elevenlabs_api_key: str | None = None
+    elevenlabs_base_url: str = "https://api.elevenlabs.io"
+    elevenlabs_image_model: str = "gemini-3-pro-image"
+    elevenlabs_image_resolution: str = "2K"
+    elevenlabs_video_model: str = "veo-3.1-fast-generate-001"
+    elevenlabs_video_resolution: str = "1080p"
+    elevenlabs_dialogue_model: str = "eleven_v3"
+    elevenlabs_default_voice_id: str = "JBFqnCBsd6RMkjVDRZzb"
+    # Character name -> voice ID.
+    elevenlabs_voice_map_json: dict[str, str] = Field(default_factory=dict)
+
+    # --- Sarvam: speech, used only when ElevenLabs speech fails ---
+    sarvam_api_key: str | None = None
+    sarvam_base_url: str = "https://api.sarvam.ai"
+    sarvam_tts_model: str = "bulbul:v3"
+    sarvam_language_code: str = "en-IN"
+    sarvam_speaker: str = "shubh"
+    # Character name -> speaker name.
+    sarvam_speaker_map_json: dict[str, str] = Field(default_factory=dict)
 
     object_storage_endpoint: str | None = None
     object_storage_bucket: str = "orpheus-assets"
@@ -74,10 +97,8 @@ class Settings(BaseSettings):
     media_webhook_secret: str = "dev-webhook-secret"
     audio_service_base_url: str = "http://localhost:8003"
     audio_service_token: str | None = None
-    seedance_service_base_url: str | None = None
-    seedance_service_token: str | None = None
-    cinematic_media_mode: str = "openai"
-    cinematic_video_provider: str = "sora_2_pro"
+    # elevenlabs = call ElevenLabs directly; services = use the media microservices.
+    cinematic_media_mode: str = "elevenlabs"
     cinematic_worker_proxy_token: str | None = None
     cinematic_orchestrator_poll_seconds: float = 3.0
     cinematic_orchestrator_max_seconds: int = 1800
@@ -121,6 +142,10 @@ class Settings(BaseSettings):
         "video_service_token",
         "media_service_token",
         "openai_api_key",
+        "openai_reasoning_model",
+        "openai_screenplay_model",
+        "elevenlabs_api_key",
+        "sarvam_api_key",
         mode="before",
     )
     @classmethod
@@ -129,12 +154,26 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("cinematic_media_mode")
+    @classmethod
+    def _migrate_media_mode(cls, value: str) -> str:
+        # Older .env files say "openai", which called media APIs directly.
+        return "elevenlabs" if value == "openai" else value
+
     @field_validator("clerk_jwt_key", mode="before")
     @classmethod
     def _normalize_pem(cls, value: object) -> object:
         if isinstance(value, str):
             return value.replace("\\n", "\n").strip() or None
         return value
+
+    @property
+    def reasoning_model(self) -> str:
+        return self.openai_reasoning_model or self.openai_model
+
+    @property
+    def screenplay_model(self) -> str:
+        return self.openai_screenplay_model or self.openai_model
 
     @property
     def cors_origin_list(self) -> list[str]:

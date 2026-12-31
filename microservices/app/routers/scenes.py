@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.concurrency import run_in_threadpool
 
 from app.config import settings
-from app.services.gemini_media import GeminiMediaClient
+from app.services import elevenlabs_media
 from app.services.scene_pipeline import (
     build_planning_prompt,
     compile_scene,
@@ -30,21 +30,16 @@ async def planning_prompt(request: PlanningPromptRequest) -> PlanningPromptRespo
 
 @router.post("/plan", response_model=SceneSpec)
 async def plan_scene(request: PlanningPromptRequest) -> SceneSpec:
-    """Call Gemini with structured output to produce a production SceneSpec."""
+    """Call the configured LLM to produce a production SceneSpec."""
 
-    if not settings.gemini_api_key:
-        raise HTTPException(status_code=503, detail="GEMINI_API_KEY is not configured")
+    if not settings.openai_api_key:
+        raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured")
     try:
-        client = GeminiMediaClient(settings.gemini_api_key)
-        return await run_in_threadpool(
-            client.plan_scene,
-            request,
-            model=settings.gemini_planner_model,
-        )
+        return await run_in_threadpool(elevenlabs_media.plan_scene, request)
     except Exception as exc:
         raise HTTPException(
             status_code=502,
-            detail=f"Gemini scene planning failed: {type(exc).__name__}: {exc}",
+            detail=f"Scene planning failed: {type(exc).__name__}: {exc}",
         ) from exc
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import Any
 
@@ -7,6 +8,10 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.config import Settings, settings
+from app.integrations.media_service.elevenlabs_flows import (
+    ElevenLabsFlows,
+    image_request,
+)
 
 
 class GeneratedImage(BaseModel):
@@ -35,10 +40,12 @@ class CinematicAssetServiceClient:
         *,
         media_transport: httpx.AsyncBaseTransport | None = None,
         character_transport: httpx.AsyncBaseTransport | None = None,
+        flows_transport: httpx.BaseTransport | None = None,
     ):
         self.settings = runtime
         self.media_transport = media_transport
         self.character_transport = character_transport
+        self.flows_transport = flows_transport
 
     def _media_headers(self) -> dict[str, str]:
         headers = {
@@ -69,8 +76,8 @@ class CinematicAssetServiceClient:
         prompt: str,
         references: list[tuple[bytes, str]] | None = None,
     ) -> GeneratedImage:
-        if self.settings.cinematic_media_mode == "openai":
-            return await self._generate_openai_image(
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            return await self._generate_elevenlabs_image(
                 prompt=prompt,
                 references=references,
             )
@@ -111,76 +118,34 @@ class CinematicAssetServiceClient:
             usage=payload.get("usage") or {},
         )
 
-    async def _generate_openai_image(
+    async def _generate_elevenlabs_image(
         self,
         *,
         prompt: str,
         references: list[tuple[bytes, str]] | None,
     ) -> GeneratedImage:
-        api_key = (self.settings.openai_api_key or "").strip()
-        if not api_key:
-            raise RuntimeError("OPENAI_API_KEY is required for image generation.")
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Accept": "application/json",
-        }
-        source_images = list(references or [])
-        async with httpx.AsyncClient(
-            base_url=self.settings.openai_api_base_url,
-            timeout=self.settings.media_job_timeout_seconds,
-            transport=self.media_transport,
-        ) as client:
-            if source_images:
-                files = [
-                    (
-                        "image[]",
-                        (f"reference-{index}.png", content, mime_type),
-                    )
-                    for index, (content, mime_type) in enumerate(
-                        source_images,
-                        start=1,
-                    )
-                ]
-                response = await client.post(
-                    "/images/edits",
-                    data={
-                        "model": self.settings.openai_image_model,
-                        "prompt": prompt,
-                        "size": "1536x1024",
-                        "quality": "high",
-                        "output_format": "png",
-                    },
-                    files=files,
-                    headers=headers,
-                )
-            else:
-                response = await client.post(
-                    "/images/generations",
-                    json={
-                        "model": self.settings.openai_image_model,
-                        "prompt": prompt,
-                        "size": "1536x1024",
-                        "quality": "high",
-                        "output_format": "png",
-                    },
-                    headers=headers,
-                )
-            response.raise_for_status()
-            payload = response.json()
-        data = payload.get("data") or []
-        encoded = data[0].get("b64_json") if data else None
-        if not isinstance(encoded, str) or not encoded:
-            raise ValueError("OpenAI returned no image data.")
-        try:
-            content = base64.b64decode(encoded, validate=True)
-        except ValueError as error:
-            raise ValueError("OpenAI returned invalid base64 image data.") from error
+        flows = ElevenLabsFlows(
+            self.settings.elevenlabs_api_key or "",
+            base_url=self.settings.elevenlabs_base_url,
+            transport=self.flows_transport,
+        )
+        result = await asyncio.to_thread(
+            flows.generate,
+            "image",
+            image_request(
+                model=self.settings.elevenlabs_image_model,
+                prompt=prompt,
+                aspect_ratio="16:9",
+                resolution=self.settings.elevenlabs_image_resolution,
+                references=references or [],
+            ),
+            timeout_seconds=self.settings.media_job_timeout_seconds,
+        )
         return GeneratedImage(
-            content=content,
-            model=self.settings.openai_image_model,
-            request_id=response.headers.get("x-request-id"),
-            revised_prompt=(data[0].get("revised_prompt") if data else None),
-            usage=payload.get("usage") or {},
+            content=result.content,
+            mime_type=result.mime_type,
+            model=result.model,
+            request_id=result.generation_id,
         )
 
     async def create_character_job(

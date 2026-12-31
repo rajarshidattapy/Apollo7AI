@@ -1598,6 +1598,7 @@
         "properties": {
           "audio": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Audio"
           }
@@ -1626,6 +1627,7 @@
             "anyOf": [
               {
                 "type": "string",
+                "format": "binary",
                 "contentMediaType": "application/octet-stream"
               },
               {
@@ -2539,6 +2541,10 @@
             "type": "number",
             "title": "Duration Seconds"
           },
+          "editorial_target_duration_seconds": {
+            "type": "number",
+            "title": "Editorial Target Duration Seconds"
+          },
           "location": {
             "type": "string",
             "title": "Location"
@@ -2572,6 +2578,7 @@
           "sequence_number",
           "title",
           "duration_seconds",
+          "editorial_target_duration_seconds",
           "location",
           "shots"
         ],
@@ -2647,6 +2654,7 @@
             "type": "string",
             "enum": [
               "openai",
+              "elevenlabs",
               "gemini",
               "databricks"
             ],

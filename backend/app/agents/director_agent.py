@@ -33,7 +33,7 @@ from app.domain.director import (
 )
 from app.domain.enums import IssueCategory, IssueSeverity, RevisionTarget
 from app.domain.review import ReviewIssue, ReviewScores
-from app.integrations.llm.client import is_openai_configured
+from app.integrations.llm.client import is_llm_configured
 from app.integrations.llm.structured_output import complete_structured
 
 PROMPT_VERSION = "director_agent_v2"
@@ -44,7 +44,7 @@ def _dumps(obj: object, limit: int = 60000) -> str:
 
 
 def _director_model() -> str:
-    return settings.openai_reasoning_model
+    return settings.reasoning_model
 
 
 class DirectorAgent:
@@ -58,8 +58,8 @@ class DirectorAgent:
         screenplay = context.inputs.get("screenplay") or {}
         style = context.inputs.get("style") or {}
 
-        if is_openai_configured():
-            llm = await self._vision_openai(
+        if is_llm_configured():
+            llm = await self._vision_llm(
                 title, genre, audience, preferences, screenplay, style
             )
             data = llm.data
@@ -103,8 +103,8 @@ class DirectorAgent:
             else None
         )
 
-        if is_openai_configured():
-            llm = await self._review_openai(context)
+        if is_llm_configured():
+            llm = await self._review_llm(context)
             parsed = llm.data
         else:
             llm = self._review_mock(context)
@@ -167,8 +167,8 @@ class DirectorAgent:
             TechnicalMetrics.model_validate(metrics_raw) if metrics_raw else None
         )
 
-        if is_openai_configured():
-            llm = await self._recalibrate_openai(context)
+        if is_llm_configured():
+            llm = await self._recalibrate_llm(context)
             parsed = llm.data
         else:
             llm = self._recalibrate_mock(context)
@@ -233,8 +233,8 @@ class DirectorAgent:
         report_id = uuid4()
         min_score = float(context.inputs.get("min_score") or 7.5)
 
-        if is_openai_configured():
-            llm = await self._continuity_openai(context)
+        if is_llm_configured():
+            llm = await self._continuity_llm(context)
             parsed = llm.data
         else:
             llm = self._continuity_mock(context)
@@ -289,7 +289,7 @@ class DirectorAgent:
             warnings=llm.warnings,
         )
 
-    async def _vision_openai(
+    async def _vision_llm(
         self,
         title: str,
         genre: str | None,
@@ -361,7 +361,7 @@ class DirectorAgent:
             prompt_version=PROMPT_VERSION,
         )
 
-    async def _review_openai(self, context: AgentContext) -> AgentResult[DirectorReviewLLMOutput]:
+    async def _review_llm(self, context: AgentContext) -> AgentResult[DirectorReviewLLMOutput]:
         user_prompt = DIRECTOR_REVIEW_USER.format(
             title=context.inputs.get("title") or "Untitled",
             scene_id=str(context.inputs["scene_id"]),
@@ -489,7 +489,7 @@ class DirectorAgent:
             prompt_version=PROMPT_VERSION,
         )
 
-    async def _recalibrate_openai(
+    async def _recalibrate_llm(
         self, context: AgentContext
     ) -> AgentResult[RecalibrationLLMOutput]:
         user_prompt = DIRECTOR_RECALIBRATE_USER.format(
@@ -603,7 +603,7 @@ class DirectorAgent:
             prompt_version=PROMPT_VERSION,
         )
 
-    async def _continuity_openai(
+    async def _continuity_llm(
         self, context: AgentContext
     ) -> AgentResult[ProjectContinuityLLMOutput]:
         user_prompt = DIRECTOR_CONTINUITY_USER.format(

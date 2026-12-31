@@ -26,11 +26,14 @@ variables:
     description: Databricks App name.
     default: orpheus-video
   video_secret_scope_name:
-    description: Gemini and worker-proxy secret scope.
+    description: LLM and worker-proxy secret scope.
     default: orpheus_video_secrets
-  openai_secret_scope_name:
-    description: Existing character-service scope containing openai_api_key.
+  elevenlabs_secret_scope_name:
+    description: Existing character-service scope containing elevenlabs_api_key.
     default: orpheus_character_secrets
+  video_model:
+    description: ElevenLabs video model. Must match ELEVENLABS_VIDEO_MODEL in app.yaml.
+    default: veo-3.1-fast-generate-001
   warehouse_id:
     description: Existing SQL warehouse ID.
     default: 8f04f23fe6eeccdc

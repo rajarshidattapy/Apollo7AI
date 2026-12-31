@@ -260,7 +260,7 @@ async function health() {
       API = base;
       localStorage.setItem('orpheus.api', base);
       $('chips').innerHTML =
-        chip('ElevenLabs key', h.eleven_labs_key) + chip('OpenAI key', h.openai_key) +
+        chip('ElevenLabs key', h.eleven_labs_key) + chip('Sarvam key', h.sarvam_key) + chip('LLM key', h.openai_key) +
         `<span class="chip">${esc(h.eleven_model)}</span><span class="chip">${esc(h.openai_model)}</span>` +
         (base ? `<span class="chip">api: ${esc(base)}</span>` : '');
       return;

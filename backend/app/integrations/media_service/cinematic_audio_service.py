@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from typing import Any
 from urllib.parse import urlsplit
-from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, Field
 
 from app.config import Settings, settings
+from app.integrations.media_service.speech import synthesize
 
 
 class AudioRender(BaseModel):
+    provider: str = "elevenlabs"
     job_id: str
     duration_seconds: float
     audio_url: str
@@ -46,8 +47,8 @@ class CinematicAudioServiceClient:
         script: str,
         music: bool = True,
     ) -> AudioRender:
-        if self.settings.cinematic_media_mode == "openai":
-            return await self._render_openai(script=script)
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            return await self._render_direct(script=script)
         async with httpx.AsyncClient(
             base_url=self.settings.audio_service_base_url,
             timeout=self.settings.media_job_timeout_seconds,
@@ -65,6 +66,7 @@ class CinematicAudioServiceClient:
         if not job_id:
             raise ValueError("Audio service returned no job ID.")
         return AudioRender(
+            provider=str(payload.get("provider") or "elevenlabs"),
             job_id=job_id,
             duration_seconds=float(
                 payload.get("duration_seconds") or payload.get("duration") or 0
@@ -78,40 +80,16 @@ class CinematicAudioServiceClient:
             cue_sheet=payload.get("cue_sheet") or [],
         )
 
-    async def _render_openai(self, *, script: str) -> AudioRender:
-        api_key = (self.settings.openai_api_key or "").strip()
-        if not api_key:
-            raise RuntimeError("OPENAI_API_KEY is required for speech generation.")
-        async with httpx.AsyncClient(
-            base_url=self.settings.openai_api_base_url,
-            timeout=self.settings.media_job_timeout_seconds,
-            transport=self.transport,
-        ) as client:
-            response = await client.post(
-                "/audio/speech",
-                json={
-                    "model": self.settings.openai_tts_model,
-                    "voice": self.settings.openai_tts_voice,
-                    "input": script,
-                    "response_format": "wav",
-                },
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Accept": "audio/wav",
-                },
-            )
-            response.raise_for_status()
-        content = response.content
-        if not content:
-            raise ValueError("OpenAI returned empty speech audio.")
+    async def _render_direct(self, *, script: str) -> AudioRender:
+        speech = await synthesize(script, self.settings, transport=self.transport)
         return AudioRender(
-            job_id=response.headers.get("x-request-id") or str(uuid4()),
-            duration_seconds=0,
-            audio_url="openai://speech",
-            has_music=False,
-            voices={"Narrator": self.settings.openai_tts_voice},
-            content=content,
-            mime_type=response.headers.get("content-type", "audio/wav"),
+            provider=speech.provider,
+            job_id=speech.job_id,
+            duration_seconds=speech.duration_seconds,
+            audio_url=f"{speech.provider}://speech",
+            voices=speech.voices,
+            content=speech.content,
+            mime_type=speech.mime_type,
         )
 
     async def asset(self, path: str) -> tuple[bytes, str]:

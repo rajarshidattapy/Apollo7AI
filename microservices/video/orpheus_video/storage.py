@@ -7,12 +7,15 @@ import os
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from .models import utc_now_iso
+
+T = TypeVar("T")
 
 
 class StateVersionConflict(RuntimeError):
@@ -32,6 +35,16 @@ def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
+def _when_unlocked(operation: Callable[[], T]) -> T:
+    """Retry briefly: Windows denies access while another thread has the file open."""
+    for _ in range(100 if os.name == "nt" else 0):
+        try:
+            return operation()
+        except PermissionError:
+            time.sleep(0.01)
+    return operation()
+
+
 def atomic_write_bytes(path: Path, value: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -42,7 +55,7 @@ def atomic_write_bytes(path: Path, value: bytes) -> None:
             handle.write(value)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary_name, path)
+        _when_unlocked(lambda: os.replace(temporary_name, path))
     except BaseException:
         Path(temporary_name).unlink(missing_ok=True)
         raise
@@ -164,7 +177,7 @@ class WorkflowStore:
         atomic_write_bytes(path, value)
 
     def read_bytes(self, path: Path) -> bytes:
-        return path.read_bytes()
+        return _when_unlocked(path.read_bytes)
 
     def write_json(self, path: Path, value: Any) -> None:
         self.write_bytes(path, canonical_json(value))
@@ -302,7 +315,7 @@ class WorkflowStore:
             return
         current = self.read_json(path)
         if current.get("job_id") == job_id:
-            path.unlink()
+            _when_unlocked(path.unlink)
 
     def project_record(self, project_id: str) -> Path:
         digest = sha256_bytes(project_id.encode())
@@ -322,15 +335,17 @@ class WorkflowStore:
         )
         for _ in range(300):
             try:
-                descriptor = os.open(
-                    path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                descriptor = _when_unlocked(
+                    lambda: os.open(
+                        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                    )
                 )
             except FileExistsError:
                 try:
                     record = self.read_json(path)
                     created_at = datetime.fromisoformat(record["created_at"])
                     if (datetime.now(UTC) - created_at).total_seconds() > 30:
-                        path.unlink(missing_ok=True)
+                        _when_unlocked(lambda: path.unlink(missing_ok=True))
                         continue
                 except (FileNotFoundError, KeyError, ValueError):
                     pass
@@ -349,7 +364,7 @@ class WorkflowStore:
             return
         current = self.read_json(path)
         if current.get("job_id") == job_id:
-            path.unlink()
+            _when_unlocked(path.unlink)
 
     def reserve_revision(
         self,

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "orpheus_audio"
 version = "0.1.0"
-description = "ElevenLabs-backed cinematic dialogue, music, and captions service"
+description = "Cinematic dialogue, music, and captions service (ElevenLabs, Sarvam fallback)"
 requires-python = ">=3.11,<3.15"
 dependencies = [
   "fastapi>=0.115,<1",

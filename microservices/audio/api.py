@@ -41,6 +41,7 @@ class AnalyzeRequest(BaseModel):
 def health():
     return {
         "eleven_labs_key": bool(pipeline.EL_KEY),
+        "sarvam_key": bool(pipeline.SARVAM_KEY),
         "openai_key": bool(pipeline.OPENAI_KEY),
         "eleven_model": pipeline.EL_MODEL,
         "openai_model": pipeline.OPENAI_MODEL,

@@ -186,7 +186,7 @@ def bootstrap(args: argparse.Namespace, spark=None) -> None:
             SUM(COALESCE(cost_usd, 0.0)) AS openai_estimated_usd,
             SUM(CASE WHEN cost_status = 'unknown' THEN 1 ELSE 0 END) AS unknown_cost_events
           FROM {events}
-          WHERE provider = 'openai'
+          WHERE provider IN ('openai', 'elevenlabs')
           GROUP BY job_id
         )
         SELECT

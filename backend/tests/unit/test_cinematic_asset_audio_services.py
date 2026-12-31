@@ -1,5 +1,7 @@
 import base64
+import io
 import json
+import wave
 
 import httpx
 import pytest
@@ -154,54 +156,128 @@ async def test_audio_client_renders_and_only_downloads_scoped_assets() -> None:
         await client.asset("/out/../secret")
 
 
-@pytest.mark.asyncio
-async def test_openai_only_image_and_speech_clients_call_openai_directly() -> None:
-    png = b"\x89PNG\r\n\x1a\nopenai"
-    wav = b"RIFFopenai"
+def runtime(**overrides) -> Settings:
+    return Settings(
+        _env_file=None,
+        database_url="postgresql+asyncpg://unused",
+        cinematic_media_mode="elevenlabs",
+        **overrides,
+    )
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["Authorization"] == "Bearer test-openai-key"
-        if request.url.path == "/v1/images/generations":
+
+@pytest.mark.asyncio
+async def test_image_client_generates_through_elevenlabs() -> None:
+    png = b"\x89PNG\r\n\x1a\nelevenlabs"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "signed.example":
+            assert "xi-api-key" not in request.headers
+            return httpx.Response(200, content=png)
+        assert request.headers["xi-api-key"] == "eleven-key"
+        if request.method == "POST":
+            assert request.url.path == "/v1/flows/image"
             body = json.loads(request.content)
-            assert body["model"] == "gpt-image-2"
-            return httpx.Response(
-                200,
-                json={
-                    "data": [{"b64_json": base64.b64encode(png).decode()}],
-                    "usage": {"total_tokens": 42},
-                },
-                headers={"x-request-id": "image-request"},
-            )
-        assert request.url.path == "/v1/audio/speech"
-        body = json.loads(request.content)
-        assert body["model"] == "gpt-4o-mini-tts"
-        assert body["response_format"] == "wav"
+            assert body["model_id"] == "gemini-3-pro-image"
+            assert body["images"][0]["type"] == "inline_base64"
+            return httpx.Response(200, json={"id": "gen-1", "status": "pending"})
+        assert request.url.path == "/v1/flows/image/gen-1"
         return httpx.Response(
             200,
-            content=wav,
-            headers={
-                "content-type": "audio/wav",
-                "x-request-id": "speech-request",
+            json={
+                "id": "gen-1",
+                "status": "completed",
+                "content_url": "https://signed.example/gen-1",
+                "content_mime_type": "image/png",
             },
         )
 
-    runtime = Settings(
-        database_url="postgresql+asyncpg://unused",
-        cinematic_media_mode="openai",
-        openai_api_key="test-openai-key",
+    client = CinematicAssetServiceClient(
+        runtime(elevenlabs_api_key="eleven-key"),
+        flows_transport=httpx.MockTransport(handler),
     )
-    transport = httpx.MockTransport(handler)
-    image_client = CinematicAssetServiceClient(
-        runtime,
-        media_transport=transport,
+    image = await client.generate_image(
+        prompt="A cinematic lighthouse.",
+        references=[(b"face", "image/png")],
     )
-    audio_client = CinematicAudioServiceClient(runtime, transport=transport)
-
-    image = await image_client.generate_image(prompt="A cinematic lighthouse.")
-    speech = await audio_client.render(script="The light returned.")
 
     assert image.content == png
-    assert image.request_id == "image-request"
-    assert speech.content == wav
-    assert speech.job_id == "speech-request"
-    assert speech.has_music is False
+    assert image.request_id == "gen-1"
+
+
+SCRIPT = """[VOICE — Mara: warm; slow]
+
+[SCENE 1 — Threshold]
+The light returned.
+Mara: We made it."""
+
+
+@pytest.mark.asyncio
+async def test_speech_uses_elevenlabs_and_never_reads_directions_aloud() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.elevenlabs.io"
+        assert json.loads(request.content)["inputs"] == [
+            {"text": "The light returned.", "voice_id": "JBFqnCBsd6RMkjVDRZzb"},
+            {"text": "We made it.", "voice_id": "mara-voice"},
+        ]
+        return httpx.Response(200, content=b"mp3", headers={"request-id": "tts-1"})
+
+    client = CinematicAudioServiceClient(
+        runtime(
+            elevenlabs_api_key="eleven-key",
+            elevenlabs_voice_map_json={"Mara": "mara-voice"},
+            sarvam_api_key="sarvam-key",
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+    speech = await client.render(script=SCRIPT)
+
+    assert speech.provider == "elevenlabs"
+    assert speech.content == b"mp3"
+    assert speech.job_id == "tts-1"
+
+
+def wav(frames: int) -> bytes:
+    output = io.BytesIO()
+    with wave.open(output, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(24000)
+        target.writeframes(b"\0\0" * frames)
+    return output.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elevenlabs_key", ["eleven-key", None])
+async def test_speech_falls_back_to_sarvam(elevenlabs_key: str | None) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.elevenlabs.io":
+            return httpx.Response(402, json={"detail": "quota"})
+        assert request.url.path == "/text-to-speech"
+        assert request.headers["api-subscription-key"] == "sarvam-key"
+        return httpx.Response(
+            200,
+            json={
+                "request_id": "sarvam-1",
+                "audios": [base64.b64encode(wav(12000)).decode()],
+            },
+        )
+
+    client = CinematicAudioServiceClient(
+        runtime(elevenlabs_api_key=elevenlabs_key, sarvam_api_key="sarvam-key"),
+        transport=httpx.MockTransport(handler),
+    )
+    speech = await client.render(script=SCRIPT)
+
+    assert speech.provider == "sarvam"
+    assert speech.mime_type == "audio/wav"
+    assert speech.duration_seconds == 1.0
+
+
+@pytest.mark.asyncio
+async def test_speech_error_is_not_hidden_without_a_fallback_key() -> None:
+    client = CinematicAudioServiceClient(
+        runtime(elevenlabs_api_key="eleven-key"),
+        transport=httpx.MockTransport(lambda _: httpx.Response(401)),
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.render(script=SCRIPT)

@@ -3,7 +3,8 @@
 Orpheus has a story-to-master production path for 30–60 second cinematic
 shorts. A creator can either review the creative locks or choose **Make the full
 film** and let the same gates advance automatically after readiness, version,
-and checksum checks. Publication media is generated only through OpenAI.
+and checksum checks. Publication media is generated through ElevenLabs,
+with Sarvam as the speech fallback.
 
 ## What is implemented
 
@@ -19,19 +20,21 @@ and checksum checks. Publication media is generated only through OpenAI.
 | Edit | Provider footage conformed to the exact runtime at 24 fps and 1920×1080, mixed audio, timeline and delivery manifest | Final cut |
 | Delivery | Immutable approval lineage and downloadable MP4 | — |
 
-`OPENAI_API_KEY` is required. There is no local simulator or silent mock-media
-fallback. `CINEMATIC_MEDIA_MODE=openai` executes the publication path:
+`OPENAI_API_KEY` (any OpenAI-compatible LLM) and `ELEVENLABS_API_KEY` are
+required. There is no local simulator or silent mock-media fallback.
+`CINEMATIC_MEDIA_MODE=elevenlabs` executes the publication path:
 
-1. GPT Image generates a neutral 85 mm face lock for every character, then
+1. ElevenLabs image generation creates a neutral 85 mm face lock for every character, then
    uses it as a reference for the corresponding full-body front/back sheet.
    It also generates every deep-focus 3/4 location plate and three-view object
    sheet.
-2. GPT Image turns the approved character sheet into a consistent multi-angle
+2. It turns the approved character sheet into a consistent multi-angle
    identity grid. The cast/world gate cannot be approved until every grid is
    complete.
-3. OpenAI text to speech renders the approved narration and dialogue.
-4. The provider compiler submits each approved shot directly to Sora 2 Pro.
-5. Orpheus polls the asynchronous OpenAI video jobs and downloads every
+3. ElevenLabs, or Sarvam when ElevenLabs is unavailable, speaks the approved narration and dialogue.
+4. The provider compiler submits each approved shot directly to
+   ElevenLabs video generation.
+5. Orpheus polls the asynchronous ElevenLabs video jobs and downloads every
    completed clip.
 6. Orpheus concatenates the clips, trims or pads the result to the exact approved
    runtime, scales/pads it to 1920×1080 at 24 fps, preserves native sound at a
@@ -43,7 +46,7 @@ The provider compiler translates approved Orpheus objects to the existing
 
 - converts every shot to continuous 24 fps scene timing;
 - expands unsupported shot lengths into the configured provider's legal
-  durations (Sora 2 Pro: 4/8/12/16/20);
+  durations (Veo 3.1: 4/6/8);
 - records an editorial trim plan so a 45-second film does not drift to a
   provider-specific runtime;
 - carries identity, wardrobe, location, camera, negative, and continuity rules;
@@ -60,7 +63,7 @@ The provider compiler translates approved Orpheus objects to the existing
   voices, generated keyframes, and final-cut approval.
 - **Make the full film** (`autopilot`): uses the identical approval records and
   content hashes, but records automated approvals as soon as each gate is
-  complete. It continues through the background worker while OpenAI jobs are
+  complete. It continues through the background worker while ElevenLabs jobs are
   active.
 
 Autopilot is not permission to approve incomplete provider work. It stops on
@@ -144,41 +147,27 @@ Open `http://localhost:3000/production`.
 Do not paste credentials into tickets or chat. Put them in the deployment
 secret manager, or in an ignored local `.env` for development.
 
-1. **OpenAI**
-   - `OPENAI_API_KEY` with Responses, Images, Audio, and Videos API access.
-   - GPT Image 2 access for identity
-     portraits, locations, props, keyframes, and image revisions.
-   - Complete API organization verification if the account requires it for GPT
-     Image access. The application intentionally keeps the model configurable;
-     evaluate the current GPT-5.6 family against the existing structured-output
-     tests and cost/latency targets before replacing the validated director
-     default.
-   - Sora 2 Pro access is used for the 1080p video route. Configure
-     `CINEMATIC_MEDIA_MODE=openai`,
-     `CINEMATIC_VIDEO_PROVIDER=sora_2_pro`, and
-     `OPENAI_VIDEO_MODEL=sora-2-pro`.
-   - `OPENAI_TTS_MODEL=gpt-4o-mini-tts` and `OPENAI_TTS_VOICE=marin`
-     configure narration.
-   - OpenAI has announced that Sora 2, Sora 2 Pro, and the Videos API shut down
-     on **September 24, 2026**, with no replacement listed. The adapter is
-     deliberately behind a provider boundary; do not make Sora-specific state
-     part of project or approval objects.
-   - The current Sora API rejects input images containing human faces and
-     blocks human-likeness character uploads by default. Human-character films
-     therefore use text-conditioned Sora plus post-generation anchor/identity
-     criticism. Keep `OPENAI_VIDEO_USE_INPUT_REFERENCE=false`. It may be
-     enabled for verified non-human productions.
-2. **Production infrastructure**
+1. **LLM**
+   - `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL` for any
+     OpenAI-compatible chat completions provider.
+2. **ElevenLabs**
+   - `ELEVENLABS_API_KEY` on a Pro plan or above, with the Image & Video
+     permission. Choose models with `ELEVENLABS_IMAGE_MODEL` and
+     `ELEVENLABS_VIDEO_MODEL`.
+   - `CINEMATIC_MEDIA_MODE=elevenlabs`.
+3. **Sarvam** (optional)
+   - `SARVAM_API_KEY` enables the speech fallback.
+4. **Production infrastructure**
    - Databricks workspace/service principal, Lakebase endpoint, Unity Catalog
      volume, and Lakeflow Jobs permissions for the existing deployed services.
    - Object storage credentials when masters should not live on local disk.
-3. **Application authentication**
+5. **Application authentication**
    - The current backend still uses the repository's hackathon
      `X-User-Id` contract. Before public deployment, replace it with verified
      Clerk JWTs (or the chosen identity provider) and map the external subject
      to an internal owner UUID. The fixed development UUID must never be treated
      as production authentication.
-4. **Durable orchestration**
+6. **Durable orchestration**
    - A reachable Redis instance and one or more ARQ workers using
      `app.workers.story_tasks.WorkerSettings`.
    - Set `CINEMATIC_ORCHESTRATOR_POLL_SECONDS` and
@@ -188,8 +177,8 @@ secret manager, or in an ignored local `.env` for development.
 
 ## Verification status
 
-OpenAI request contracts are covered with mocked tests for GPT Image, speech,
-and Sora submit/poll/download, alongside the creative approval, authenticated
+LLM, ElevenLabs, and Sarvam request contracts are covered with mocked tests for
+images, speech, and video submit/poll/download, alongside the creative approval, authenticated
 asset-download, and final conformance tests. A paid staging run is still
 required to judge aesthetic quality and provider availability.
 

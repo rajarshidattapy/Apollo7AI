@@ -130,7 +130,7 @@ class VideoWorkers:
             references=references,
         )
         return generated, self._event(
-            provider="openai",
+            provider="elevenlabs",
             operation=operation,
             model=generated.model,
             request_id=generated.request_id,
@@ -265,7 +265,8 @@ class VideoWorkers:
         *,
         required_tail: tuple[bytes, str] | None = None,
     ) -> tuple[list[bytes], list[str]]:
-        values = pairs[: 11 if required_tail else 12]
+        # ElevenLabs image models accept at most 10 references.
+        values = pairs[: 9 if required_tail else 10]
         if required_tail is not None:
             values.append(required_tail)
         return (
@@ -944,7 +945,8 @@ class VideoWorkers:
         if self.transcriber is not None and any(
             shot.sound_intent for shot in scene_plan.shots
         ):
-            with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
+            with tempfile.TemporaryDirectory() as directory:
+                audio = (Path(directory) / "audio.wav").as_posix()
                 run_ffmpeg(
                     [
                         "-i",
@@ -954,10 +956,10 @@ class VideoWorkers:
                         "1",
                         "-ar",
                         "16000",
-                        audio.name,
+                        audio,
                     ]
                 )
-                transcript = self.transcriber.transcribe(audio.name)
+                transcript = self.transcriber.transcribe(audio)
         payload = {
             "project_id": state.project_id,
             "scene": scene_plan.model_dump(mode="json"),
@@ -1071,13 +1073,12 @@ class VideoWorkers:
     @staticmethod
     def _concat(inputs: list[Path], target: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".txt", encoding="utf-8"
-        ) as listing:
-            for path in inputs:
-                escaped = path.resolve().as_posix().replace("'", "'\\''")
-                listing.write(f"file '{escaped}'\n")
-            listing.flush()
+        with tempfile.TemporaryDirectory() as directory:
+            listing = Path(directory) / "inputs.txt"
+            with listing.open("w", encoding="utf-8") as handle:
+                for path in inputs:
+                    escaped = path.resolve().as_posix().replace("'", "'\\''")
+                    handle.write(f"file '{escaped}'\n")
             run_ffmpeg(
                 [
                     "-f",
@@ -1085,7 +1086,7 @@ class VideoWorkers:
                     "-safe",
                     "0",
                     "-i",
-                    listing.name,
+                    listing.as_posix(),
                     "-c",
                     "copy",
                     "-movflags",

@@ -1,12 +1,12 @@
 # OrpheusAI Character Normalization Service
 
-This directory is a standalone Databricks App and Lakeflow Jobs bundle. It accepts one character image, normalizes the design, generates an eight-angle grid with GPT Image 2, stores the source and final assets in a Unity Catalog managed Volume, and records OpenAI and Databricks cost telemetry.
+This directory is a standalone Databricks App and Lakeflow Jobs bundle. It accepts one character image, normalizes the design, generates an eight-angle grid with ElevenLabs image generation (`ELEVENLABS_IMAGE_MODEL`, Gemini 3 Pro Image by default), stores the source and final assets in a Unity Catalog managed Volume, and records generation and Databricks cost telemetry.
 
 ## Runtime flow
 
 1. `POST /v1/character-jobs` sanitizes the upload and writes `source/source.png`.
 2. The App submits the `character_generation` Lakeflow Job and returns HTTP 202.
-3. The serverless wheel task exchanges its notebook token for an App-audience OAuth token, then uses the App's private OpenAI proxy to create the normalized front view, cardinal anchors, diagonal views, and deterministic grid.
+3. The serverless wheel task exchanges its notebook token for an App-audience OAuth token, then uses the App's private image proxy to create the normalized front view, cardinal anchors, diagonal views, and deterministic grid.
 4. `manifest.json` is written last. The status API exposes authenticated Databricks Files API links only after the manifest is complete.
 5. The hourly reconciliation job joins `system.billing.usage` with `system.billing.list_prices`, upserts the Lakeflow list-price cost, and updates the manifest.
 
@@ -33,11 +33,12 @@ Internal `_request.json`, `_idempotency`, and `_deleted` records provide restart
 - The cloud/region object-storage list rate in USD per GiB-month. It is used
   only for the service/day managed-Volume estimate.
 - `system.billing.usage` and `system.billing.list_prices` enabled and readable by the worker service principal.
-- App egress to `api.openai.com`, plus Lakeflow egress to the private Databricks
+- App egress to `api.elevenlabs.io` (and the signed download URLs it returns), plus Lakeflow egress to the private Databricks
   App URL and the configured Python package index.
-- A verified OpenAI API organization if required for GPT Image access.
+- An ElevenLabs plan with API access to image generation (Pro or above) and an API
+  key with the Image & Video permission.
 
-The service intentionally does not place the OpenAI key in bundle variables or source control.
+The service intentionally does not place the ElevenLabs key in bundle variables or source control.
 
 ### Discovered development workspace
 
@@ -54,10 +55,10 @@ The `dev` target is preconfigured from the signed-in Databricks workspace:
 This workspace is Databricks Free Edition. Standard Unity Catalog catalogs and
 managed default storage are available, but `system.billing` currently exposes no
 readable tables. The `dev` target therefore deploys the reconciliation job with
-its schedule paused; OpenAI usage-cost events remain available immediately, while
+its schedule paused; generation events remain available immediately, while
 Databricks compute cost stays `pending_billing`. Free Edition's Lakeflow egress
-does not call OpenAI directly: the worker obtains an App-audience OAuth token and
-calls the private App proxy, whose OpenAI key is injected from a Databricks secret
+does not call ElevenLabs directly: the worker obtains an App-audience OAuth token and
+calls the private App proxy, whose ElevenLabs key is injected from a Databricks secret
 resource. For production, use a paid workspace with billing system tables and
 configurable serverless egress.
 
@@ -85,8 +86,8 @@ Populate the secret after the bundle creates the scope:
 ```bash
 databricks secrets put-secret \
   orpheus_character_secrets \
-  openai_api_key \
-  --string-value "$OPENAI_API_KEY"
+  elevenlabs_api_key \
+  --string-value "$ELEVENLABS_API_KEY"
 
 WORKER_PROXY_TOKEN="$(openssl rand -hex 32)"
 databricks secrets put-secret \
@@ -142,13 +143,13 @@ paths, byte counts, and SHA-256 hashes. Other private Databricks Apps should use
 the service path with an App-audience OAuth token; the Files API path remains
 available to trusted principals with Volume grants.
 
-`GET /v1/character-jobs/{job_id}/costs` returns one event per OpenAI attempt. OpenAI values are usage-derived estimates with a versioned price snapshot. Lakeflow cost remains `pending_billing` until the hourly system-table reconciliation observes the run.
+`GET /v1/character-jobs/{job_id}/costs` returns one event per generation attempt. ElevenLabs bills in credits and does not report a price per request, so `cost_usd` is null and `cost_status` is `unknown`; the `openai_*` field names are kept for API compatibility. Lakeflow cost remains `pending_billing` until the hourly system-table reconciliation observes the run.
 
 `DELETE /v1/character-jobs/{job_id}` is allowed only after a terminal status. It removes the job folder, preserves the idempotency record, and writes a deletion tombstone that the reconciliation job applies to `character_jobs`.
 
 ## Local verification
 
-The unit suite uses fake OpenAI and Databricks clients and never spends API credit:
+The unit suite uses fake ElevenLabs and Databricks clients and never spends API credit:
 
 ```bash
 python -m venv .venv
@@ -156,7 +157,7 @@ python -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-For a local API process, copy `.env.example`, set `OPENAI_API_KEY`, leave
+For a local API process, copy `.env.example`, set `ELEVENLABS_API_KEY`, leave
 `CHARACTER_GENERATION_JOB_ID` empty, and run:
 
 ```bash
@@ -168,10 +169,10 @@ For a local API process, copy `.env.example`, set `OPENAI_API_KEY`, leave
 
 Local mode executes the same `CharacterWorker` asynchronously inside the API
 process, stores outputs under `.local-volume`, and exposes local download routes
-in completed status responses. It calls the real OpenAI Image Edit API and
+in completed status responses. It calls the real ElevenLabs API and
 therefore spends API credit. Production mode remains Lakeflow-backed and reads
-the OpenAI key through the App's Databricks secret resource. The Lakeflow worker
-never receives the OpenAI key.
+the ElevenLabs key through the App's Databricks secret resource. The Lakeflow worker
+never receives the ElevenLabs key.
 
 Run the authenticated deployed-workspace smoke test with:
 

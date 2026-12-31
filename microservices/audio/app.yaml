@@ -8,6 +8,8 @@ command:
 env:
   - name: ELEVENLABS_API_KEY
     valueFrom: elevenlabs-api-key
+  - name: SARVAM_API_KEY
+    valueFrom: sarvam-api-key
   - name: AUDIO_SERVICE_TOKEN
     valueFrom: audio-service-token
   - name: AUDIO_VOLUME_PATH

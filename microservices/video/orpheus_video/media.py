@@ -95,10 +95,11 @@ def validate_audio(
         raise MediaValidationError(
             "Audio must be WAV, MP3, M4A, AAC, or FLAC"
         )
-    with tempfile.NamedTemporaryFile(suffix=suffix) as handle:
-        handle.write(value)
-        handle.flush()
-        duration = _duration_from_ffmpeg(handle.name)
+    # Not NamedTemporaryFile: Windows stops ffmpeg opening a file we hold open.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / f"audio{suffix}"
+        path.write_bytes(value)
+        duration = _duration_from_ffmpeg(path.as_posix())
     if abs(duration - expected_duration) > tolerance_seconds:
         raise MediaValidationError(
             "Audio duration must match the scene within 250 milliseconds"

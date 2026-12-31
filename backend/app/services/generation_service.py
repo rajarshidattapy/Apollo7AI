@@ -1,3 +1,4 @@
+import asyncio
 from uuid import UUID, uuid4
 
 import httpx
@@ -13,6 +14,11 @@ from app.integrations.media_service.cinematic_asset_service import (
 )
 from app.integrations.media_service.cinematic_audio_service import (
     cinematic_audio_service_client,
+)
+from app.integrations.media_service.elevenlabs_flows import (
+    ElevenLabsFlows,
+    video_durations,
+    video_request,
 )
 from app.integrations.media_service.schemas import (
     MediaGenerationInput,
@@ -94,11 +100,11 @@ class GenerationService:
 
         for job in jobs:
             try:
-                response, asset = await self._send_to_openai(job.request_payload)
+                response, asset = await self._send_to_provider(job.request_payload)
                 job.provider_job_id = response.provider_job_id
                 job.status = GenerationStatus(response.status)
                 if asset is not None:
-                    content, mime_type, asset_type, suffix = asset
+                    content, mime_type, asset_type, suffix, provider = asset
                     key = build_storage_key(
                         project_id,
                         "scene-generation",
@@ -113,7 +119,7 @@ class GenerationService:
                         mime_type=mime_type,
                         checksum=checksum(content),
                         metadata_={
-                            "provider": "openai",
+                            "provider": provider,
                             "provider_job_id": response.provider_job_id,
                             "generation_job_id": str(job.id),
                         },
@@ -128,32 +134,35 @@ class GenerationService:
         await session.flush()
         return jobs
 
-    async def _send_to_openai(
+    async def _send_to_provider(
         self,
         payload: dict,
     ) -> tuple[
         MediaGenerationResponse,
-        tuple[bytes, str, str, str] | None,
+        tuple[bytes, str, str, str, str] | None,
     ]:
-        if not settings.openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is required for media generation.")
         job_type = GenerationType(payload["job_type"])
         media_input = payload.get("input") or {}
         prompt = str(media_input.get("prompt") or "")
-        if media_input.get("negative_prompt"):
-            prompt = f"{prompt}\n\nAvoid: {media_input['negative_prompt']}"
+        negative_prompt = str(media_input.get("negative_prompt") or "")
 
         if job_type in {
             GenerationType.CHARACTER_REFERENCE,
             GenerationType.STORYBOARD,
         }:
-            image = await cinematic_asset_service_client.generate_image(prompt=prompt)
+            image = await cinematic_asset_service_client.generate_image(
+                prompt=(
+                    f"{prompt}\n\nAvoid: {negative_prompt}"
+                    if negative_prompt
+                    else prompt
+                )
+            )
             return (
                 MediaGenerationResponse(
-                    provider_job_id=image.request_id or f"openai-image-{uuid4()}",
+                    provider_job_id=image.request_id or f"image-{uuid4()}",
                     status=GenerationStatus.COMPLETED,
                 ),
-                (image.content, image.mime_type, job_type.value, ".png"),
+                (image.content, image.mime_type, job_type.value, ".png", "elevenlabs"),
             )
 
         if job_type in {
@@ -165,13 +174,19 @@ class GenerationService:
                 music=False,
             )
             if speech.content is None:
-                raise ValueError("OpenAI speech returned no audio.")
+                raise ValueError("Speech generation returned no audio.")
             return (
                 MediaGenerationResponse(
                     provider_job_id=speech.job_id,
                     status=GenerationStatus.COMPLETED,
                 ),
-                (speech.content, speech.mime_type, job_type.value, ".wav"),
+                (
+                    speech.content,
+                    speech.mime_type,
+                    job_type.value,
+                    ".wav" if "wav" in speech.mime_type else ".mp3",
+                    speech.provider,
+                ),
             )
 
         if job_type in {
@@ -180,31 +195,26 @@ class GenerationService:
             GenerationType.FINAL_SCENE_RENDER,
         }:
             duration = float(media_input.get("duration_seconds") or 8)
-            seconds = next(
-                value for value in (4, 8, 12, 16, 20) if value >= min(duration, 20)
+            supported = video_durations(settings.elevenlabs_video_model)
+            seconds = min(
+                (value for value in supported if value >= duration),
+                default=max(supported),
             )
-            async with httpx.AsyncClient(
-                base_url=settings.openai_api_base_url,
-                timeout=120,
-            ) as client:
-                response = await client.post(
-                    "/videos",
-                    files=[
-                        ("model", (None, settings.openai_video_model)),
-                        ("prompt", (None, prompt)),
-                        ("size", (None, "1920x1080")),
-                        ("seconds", (None, str(seconds))),
-                    ],
-                    headers={
-                        "Authorization": f"Bearer {settings.openai_api_key}",
-                        "Accept": "application/json",
-                    },
-                )
-                response.raise_for_status()
-                result = response.json()
-            provider_job_id = str(result.get("id") or "")
-            if not provider_job_id:
-                raise ValueError("OpenAI returned no video ID.")
+            flows = ElevenLabsFlows(
+                settings.elevenlabs_api_key or "",
+                base_url=settings.elevenlabs_base_url,
+            )
+            provider_job_id = await asyncio.to_thread(
+                flows.create,
+                "video",
+                video_request(
+                    model=settings.elevenlabs_video_model,
+                    prompt=prompt,
+                    duration_seconds=seconds,
+                    negative_prompt=negative_prompt,
+                    resolution=settings.elevenlabs_video_resolution,
+                ),
+            )
             return (
                 MediaGenerationResponse(
                     provider_job_id=provider_job_id,
@@ -213,7 +223,7 @@ class GenerationService:
                 None,
             )
 
-        raise ValueError(f"{job_type.value} is unavailable in OpenAI-only media mode.")
+        raise ValueError(f"{job_type.value} is not supported.")
 
     async def get_scene_jobs(
         self,

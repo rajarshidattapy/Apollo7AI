@@ -16,7 +16,7 @@ const FPS = 24;
 const DEFAULT_DURATION = 6;
 
 function partitionDuration(seconds: number): number {
-  // Snap to nearest valid Veo partition (4 / 6 / 8).
+  // Snap to nearest supported clip length (4 / 6 / 8).
   const allowed = [4, 6, 8];
   let best = 6;
   let bestDiff = Infinity;

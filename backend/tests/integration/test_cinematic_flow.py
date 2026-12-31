@@ -399,10 +399,11 @@ def test_story_to_downloadable_cinematic_master(tmp_path) -> None:
         assert response.status_code == 200, response.text
         providers = {item["provider_id"]: item for item in response.json()}
         assert set(providers) == {
-            "openai_director",
-            "gpt_image_2",
-            "sora_2_pro",
-            "openai_tts",
+            "llm_director",
+            "elevenlabs_image",
+            "elevenlabs_video",
+            "elevenlabs_tts",
+            "sarvam_tts",
         }
 
         response = client.get(

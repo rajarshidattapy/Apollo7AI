@@ -62,7 +62,7 @@ async def review_project_continuity(
     Project-wide consistency review across scenes (not single-clip only).
 
     Escalates ambiguous continuity calls to the human layer for recalibration.
-    Uses OPENAI_REASONING_MODEL (gpt-5.5 by default).
+    Uses OPENAI_REASONING_MODEL, or OPENAI_MODEL when that is not set.
     """
     report, revision_jobs = await director_service.review_project_continuity(
         session,
@@ -73,7 +73,7 @@ async def review_project_continuity(
     return {
         "report": report.model_dump(mode="json"),
         "revision_jobs": revision_jobs,
-        "model": settings.openai_reasoning_model,
+        "model": settings.reasoning_model,
         "policy": {
             "director_min_score": settings.director_min_score,
             "max_scene_revisions": settings.max_scene_revisions,

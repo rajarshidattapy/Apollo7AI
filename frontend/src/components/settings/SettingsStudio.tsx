@@ -280,8 +280,8 @@ export function SettingsStudio() {
                     onChange={(v) => update({ imageModel: v })}
                     options={[
                       {
-                        value: "gpt-image-2-2026-04-21",
-                        label: "gpt-image-2-2026-04-21",
+                        value: "gemini-3-pro-image",
+                        label: "gemini-3-pro-image",
                       },
                       {
                         value: "Director choose",
@@ -470,7 +470,7 @@ export function SettingsStudio() {
                   </span>
                 </Row>
                 <p className="mt-8 text-sm leading-relaxed text-arena-sepia">
-                  Service tokens and OpenAI keys never leave the Backend or
+                  Service tokens and provider keys never leave the Backend or
                   Databricks secret scope. Rotate{" "}
                   <span className="text-arena-parchment">CHARACTER_SERVICE_TOKEN</span>{" "}
                   when Databricks OAuth expires.

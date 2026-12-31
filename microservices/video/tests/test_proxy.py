@@ -15,9 +15,9 @@ def test_provider_proxy_preserves_stable_provider_error() -> None:
         request=request,
         json={
             "error": {
-                "code": "gemini_access_denied",
+                "code": "elevenlabs_access_denied",
                 "message": (
-                    "The configured Gemini project does not have Veo access."
+                    "The elevenlabs API key was rejected or lacks access."
                 ),
                 "retryable": False,
                 "request_id": "request",
@@ -29,7 +29,7 @@ def test_provider_proxy_preserves_stable_provider_error() -> None:
     try:
         DatabricksProviderProxy._decode(response)
     except ProviderProxyError as error:
-        assert error.code == "gemini_access_denied"
+        assert error.code == "elevenlabs_access_denied"
         assert error.status_code == 403
         assert error.retryable is False
     else:

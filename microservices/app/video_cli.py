@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 
-from app.services.gemini_media import GeminiMediaClient, mux_audio
+from app.config import settings
+from app.services.elevenlabs_media import (
+    ElevenLabsMediaClient,
+    mux_audio,
+    plan_scene,
+)
 from app.services.scene_pipeline import build_planning_prompt, compile_scene
 from app.video_models import (
     CompiledScene,
@@ -28,14 +32,11 @@ def main() -> None:
 
     plan = subparsers.add_parser(
         "plan-scene",
-        help="call Gemini to turn screenplay input into a production SceneSpec",
+        help="call the LLM to turn screenplay input into a production SceneSpec",
     )
     plan.add_argument("request", type=Path)
     plan.add_argument("--output", type=Path, required=True)
-    plan.add_argument(
-        "--model",
-        default=os.getenv("GEMINI_PLANNER_MODEL", "gemini-3.5-flash"),
-    )
+    plan.add_argument("--model", default=settings.openai_model)
 
     compile_parser = subparsers.add_parser(
         "compile",
@@ -55,7 +56,7 @@ def main() -> None:
 
     generate = subparsers.add_parser(
         "generate-shot",
-        help="execute one compiled Gemini Omni Flash or Veo shot",
+        help="generate one compiled shot with ElevenLabs",
     )
     generate.add_argument("compiled_scene", type=Path)
     generate.add_argument("--shot-id", required=True)
@@ -84,8 +85,7 @@ def main() -> None:
         request = PlanningPromptRequest.model_validate_json(
             args.request.read_text(encoding="utf-8")
         )
-        api_key = os.getenv("GEMINI_API_KEY", "")
-        scene = GeminiMediaClient(api_key).plan_scene(request, model=args.model)
+        scene = plan_scene(request, model=args.model)
         _write_json(args.output, scene.model_dump(mode="json"))
         return
     if args.command == "generate-shot":
@@ -93,8 +93,7 @@ def main() -> None:
             args.compiled_scene.read_text(encoding="utf-8")
         )
         shot = _find_shot(compiled, args.shot_id)
-        api_key = os.getenv("GEMINI_API_KEY", "")
-        GeminiMediaClient(api_key).generate_video(shot, args.output)
+        ElevenLabsMediaClient().generate_video(shot, args.output)
         return
     if args.command == "generate-keyframe":
         compiled = CompiledScene.model_validate_json(
@@ -112,12 +111,13 @@ def main() -> None:
             MediaAsset.model_validate(item)
             for item in shot.keyframe_reference_manifest
         ]
-        api_key = os.getenv("GEMINI_API_KEY", "")
-        GeminiMediaClient(api_key).generate_keyframe(
+        path = ElevenLabsMediaClient().generate_keyframe(
             prompt=prompt,
             references=references,
             output_path=args.output,
+            aspect_ratio=shot.provider_request["aspect_ratio"],
         )
+        print(path)
         return
     mux_audio(
         video_path=args.video,

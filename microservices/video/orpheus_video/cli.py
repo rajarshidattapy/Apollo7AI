@@ -7,8 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import CharacterServiceClient, DatabricksAppAuthenticator
+from .config import DEFAULT_PLANNER_MODEL, DEFAULT_TRANSCRIPTION_MODEL
+from .elevenlabs_flows import (
+    DEFAULT_IMAGE_MODEL,
+    DEFAULT_VIDEO_MODEL,
+    video_durations,
+)
 from .jobs import DatabricksJobRunner, RecordingJobRunner
-from .providers import GeminiVeoProvider, OpenAIProvider, OpenAISoraProvider
+from .llm import DEFAULT_BASE_URL, LLMClient
+from .providers import ElevenLabsProvider, ElevenLabsVideoProvider, LLMPlanner
 from .proxy import DatabricksProviderProxy
 from .storage import WorkflowStore
 from .telemetry import SparkDeltaObserver
@@ -47,19 +54,19 @@ def _common_parser(description: str) -> argparse.ArgumentParser:
     parser.add_argument("--assembly-job-id", type=int, default=0)
     parser.add_argument("--jobs-table", default="")
     parser.add_argument("--events-table", default="")
-    parser.add_argument("--planner-model", default="gpt-5.6")
-    parser.add_argument("--image-model", default="gpt-image-2")
-    parser.add_argument("--transcription-model", default="gpt-4o-transcribe")
-    parser.add_argument(
-        "--video-provider", choices=("sora", "gemini"), default="sora"
-    )
-    parser.add_argument("--video-model", default="sora-2-pro")
-    parser.add_argument("--video-size", default="1920x1080")
-    parser.add_argument(
-        "--video-use-input-reference",
-        action="store_true",
-        help="Use the approved first frame with Sora (non-human images only).",
-    )
+    # Lakeflow workers take these from resources/jobs.yml; local runs from the shell.
+    for flag, variable, default in (
+        ("--planner-model", "OPENAI_MODEL", DEFAULT_PLANNER_MODEL),
+        ("--image-model", "ELEVENLABS_IMAGE_MODEL", DEFAULT_IMAGE_MODEL),
+        ("--video-model", "ELEVENLABS_VIDEO_MODEL", DEFAULT_VIDEO_MODEL),
+        ("--video-resolution", "ELEVENLABS_VIDEO_RESOLUTION", "1080p"),
+        (
+            "--transcription-model",
+            "ELEVENLABS_TRANSCRIPTION_MODEL",
+            DEFAULT_TRANSCRIPTION_MODEL,
+        ),
+    ):
+        parser.add_argument(flag, default=os.getenv(variable, "").strip() or default)
     return parser
 
 
@@ -87,11 +94,7 @@ def _runtime(args: argparse.Namespace) -> VideoWorkers:
             "transcription": args.transcription_model,
             "video": args.video_model,
         },
-        video_durations=(
-            (20, 16, 12, 8, 4)
-            if args.video_provider == "sora"
-            else (8, 6, 4)
-        ),
+        video_durations=video_durations(args.video_model),
         state_observer=(
             SparkDeltaObserver(
                 jobs_table=args.jobs_table,
@@ -108,6 +111,8 @@ def _runtime(args: argparse.Namespace) -> VideoWorkers:
             worker_token=_load_secret(
                 args.secret_scope, args.worker_token_key
             ),
+            planner_model=args.planner_model,
+            image_model=args.image_model,
             video_model=args.video_model,
         )
         planner = proxy
@@ -115,35 +120,25 @@ def _runtime(args: argparse.Namespace) -> VideoWorkers:
         transcriber = proxy
         videos = proxy.video_adapter()
     else:
-        openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-        if not openai_key:
-            raise RuntimeError(
-                "Direct local execution requires OPENAI_API_KEY"
-            )
-        planner = OpenAIProvider(
-            api_key=openai_key,
+        elevenlabs_key = os.getenv("ELEVENLABS_API_KEY", "")
+        planner = LLMPlanner(
+            llm=LLMClient(
+                os.getenv("OPENAI_API_KEY", ""),
+                base_url=os.getenv("OPENAI_BASE_URL", "").strip() or DEFAULT_BASE_URL,
+            ),
             planner_model=args.planner_model,
+        )
+        images = ElevenLabsProvider(
+            api_key=elevenlabs_key,
             image_model=args.image_model,
             transcription_model=args.transcription_model,
         )
-        images = planner
-        transcriber = planner
-        if args.video_provider == "sora":
-            videos = OpenAISoraProvider(
-                api_key=openai_key,
-                model=args.video_model,
-                size=args.video_size,
-                use_input_reference=args.video_use_input_reference,
-            )
-        else:
-            gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-            if not gemini_key:
-                raise RuntimeError(
-                    "Gemini video generation requires GEMINI_API_KEY"
-                )
-            videos = GeminiVeoProvider(
-                api_key=gemini_key, model=args.video_model
-            )
+        transcriber = images
+        videos = ElevenLabsVideoProvider(
+            api_key=elevenlabs_key,
+            model=args.video_model,
+            resolution=args.video_resolution,
+        )
     return VideoWorkers(
         workflow=workflow,
         store=store,

@@ -30,7 +30,7 @@ def local_settings(tmp_path: Path) -> Settings:
         jobs_table="local.jobs",
         events_table="local.events",
         databricks_costs_table="local.costs",
-        model="gpt-image-2-2026-04-21",
+        model="gemini-3-pro-image",
         prompt_version="character-v1",
         secret_scope="scope",
         secret_key="key",

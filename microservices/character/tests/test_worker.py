@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from orpheus_character.image_generator import GenerationFailed
 from orpheus_character.models import utc_now_iso
-from orpheus_character.openai_images import GenerationFailed
 from orpheus_character.storage import (
     JobPaths,
     atomic_write_json,
@@ -52,7 +52,7 @@ class FakeGenerator:
                     "started_at": utc_now_iso(),
                     "finished_at": utc_now_iso(),
                     "latency_ms": 1,
-                    "provider": "openai",
+                    "provider": "elevenlabs",
                     "request_id": "req_fail",
                     "model": "test",
                     "quality": "medium",
@@ -78,7 +78,7 @@ class FakeGenerator:
                 "started_at": utc_now_iso(),
                 "finished_at": utc_now_iso(),
                 "latency_ms": 1,
-                "provider": "openai",
+                "provider": "elevenlabs",
                 "request_id": "req_ok",
                 "model": "test",
                 "quality": "medium",

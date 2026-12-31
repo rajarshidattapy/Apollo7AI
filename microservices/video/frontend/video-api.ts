@@ -102,7 +102,7 @@ export interface CriticReport {
 
 export interface ProviderEvent {
   event_id: string;
-  provider: "openai" | "gemini" | "databricks";
+  provider: "openai" | "elevenlabs" | "gemini" | "databricks";
   operation: string;
   model: string;
   request_id?: string | null;

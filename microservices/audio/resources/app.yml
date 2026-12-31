@@ -21,6 +21,12 @@ resources:
             scope: ${resources.secret_scopes.audio_secrets.name}
             key: elevenlabs_api_key
             permission: READ
+        - name: sarvam-api-key
+          description: Fallback speech provider credential.
+          secret:
+            scope: ${resources.secret_scopes.audio_secrets.name}
+            key: sarvam_api_key
+            permission: READ
         - name: audio-service-token
           description: Shared bearer token for the trusted Orpheus backend.
           secret:

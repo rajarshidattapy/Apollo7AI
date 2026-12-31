@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import io
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from orpheus_character.openai_proxy import (
+from orpheus_character.image_proxy import (
     DatabricksAppImageProxy,
     ProxyRequestError,
 )
@@ -58,9 +57,9 @@ async def test_lakeflow_token_is_exchanged_for_app_audience(
             return FakeResponse(
                 200,
                 {
-                    "data": [{"b64_json": "aW1hZ2U="}],
-                    "usage": {"input_tokens": 1},
-                    "request_id": "req_proxy",
+                    "content_base64": "aW1hZ2U=",
+                    "mime_type": "image/png",
+                    "generation_id": "gen_proxy",
                 },
             )
 
@@ -71,25 +70,20 @@ async def test_lakeflow_token_is_exchanged_for_app_audience(
         proxy_token="shared-token",
         workspace_client=FakeWorkspace(),
     )
-    response = await proxy.images.edit(
-        model="gpt-image-2-2026-04-21",
-        image=[io.BytesIO(b"png")],
-        prompt="prompt",
-        size="1024x1536",
-        quality="medium",
-        background="opaque",
-        output_format="png",
+    response = await proxy.generate(
+        model="gemini-3-pro-image", prompt="prompt", references=[b"png"]
     )
 
     exchange = next(call for call in calls if call[0].endswith("/oidc/v1/token"))
     assert exchange[1]["data"]["subject_token"] == "notebook-token"
     assert exchange[1]["data"]["audience"] == "app-oauth-client-id"
     app_call = next(
-        call for call in calls if call[0].endswith("/openai-images/edit")
+        call for call in calls if call[0].endswith("/images/edit")
     )
     assert app_call[1]["headers"]["Authorization"] == "Bearer audience-token"
     assert app_call[1]["headers"]["X-Orpheus-Worker-Token"] == "shared-token"
-    assert response._request_id == "req_proxy"
+    assert response.generation_id == "gen_proxy"
+    assert response.content == b"image"
 
 
 @pytest.mark.asyncio
@@ -118,14 +112,8 @@ async def test_failed_audience_exchange_is_sanitized(
     )
 
     with pytest.raises(ProxyRequestError) as captured:
-        await proxy.images.edit(
-            model="gpt-image-2-2026-04-21",
-            image=[io.BytesIO(b"png")],
-            prompt="prompt",
-            size="1024x1536",
-            quality="medium",
-            background="opaque",
-            output_format="png",
+        await proxy.generate(
+            model="gemini-3-pro-image", prompt="prompt", references=[b"png"]
         )
     assert captured.value.code == "proxy_token_exchange_failed"
     assert captured.value.status_code == 401

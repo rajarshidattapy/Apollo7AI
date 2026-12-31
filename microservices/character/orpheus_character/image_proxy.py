@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
-from pathlib import Path
+import base64
+from collections.abc import Sequence
 from typing import Any
+
+from .elevenlabs_flows import GeneratedMedia
 
 
 class ProxyRequestError(RuntimeError):
@@ -13,28 +15,17 @@ class ProxyRequestError(RuntimeError):
         *,
         status_code: int | None = None,
         code: str | None = None,
-        body: dict[str, Any] | None = None,
     ):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
-        self.body = body or {}
-
-
-@dataclass(frozen=True)
-class ProxyImage:
-    b64_json: str
-
-
-@dataclass(frozen=True)
-class ProxyResponse:
-    data: list[ProxyImage]
-    usage: dict[str, Any] | None
-    _request_id: str | None = None
+        self.retryable = status_code is not None and (
+            status_code == 429 or status_code >= 500
+        )
 
 
 class DatabricksAppImageProxy:
-    """OpenAI-compatible image edit client routed through a private Databricks App."""
+    """Image client for workers that can only reach the private Databricks App."""
 
     def __init__(
         self,
@@ -45,10 +36,10 @@ class DatabricksAppImageProxy:
         workspace_client: Any | None = None,
     ):
         if not proxy_url.startswith("https://"):
-            raise ValueError("OpenAI proxy URL must use HTTPS")
+            raise ValueError("Image proxy URL must use HTTPS")
         proxy_token = proxy_token.strip()
         if not proxy_token:
-            raise ValueError("OpenAI proxy token is empty")
+            raise ValueError("Image proxy token is empty")
         if workspace_client is None:
             from databricks.sdk import WorkspaceClient
 
@@ -58,7 +49,6 @@ class DatabricksAppImageProxy:
         self.proxy_app_name = proxy_app_name.strip()
         self.workspace = workspace_client
         self._audience_headers: dict[str, str] | None = None
-        self.images = self
 
     async def _authorization_headers(self) -> dict[str, str]:
         if not self.proxy_app_name:
@@ -128,40 +118,32 @@ class DatabricksAppImageProxy:
         }
         return dict(self._audience_headers)
 
-    async def edit(
-        self,
-        *,
-        model: str,
-        image: list[Any],
-        prompt: str,
-        size: str,
-        quality: str,
-        background: str,
-        output_format: str,
-    ) -> ProxyResponse:
+    async def generate(
+        self, *, model: str, prompt: str, references: Sequence[bytes]
+    ) -> GeneratedMedia:
         import httpx
 
-        files = []
-        for index, handle in enumerate(image):
-            name = Path(getattr(handle, "name", f"reference-{index}.png")).name
-            files.append(("image", (name, handle.read(), "image/png")))
         headers = await self._authorization_headers()
         headers["X-Orpheus-Worker-Token"] = self.proxy_token
-        async with httpx.AsyncClient(timeout=210.0, follow_redirects=False) as client:
-            response = await client.post(
-                f"{self.proxy_url}/api/internal/openai-images/edit",
-                headers=headers,
-                data={
-                    "model": model,
-                    "prompt": prompt,
-                    "size": size,
-                    "quality": quality,
-                    "background": background,
-                    "output_format": output_format,
-                },
-                files=files,
-            )
-        payload: dict[str, Any]
+        try:
+            async with httpx.AsyncClient(
+                timeout=240.0, follow_redirects=False
+            ) as client:
+                response = await client.post(
+                    f"{self.proxy_url}/api/internal/images/edit",
+                    headers=headers,
+                    data={"model": model, "prompt": prompt},
+                    files=[
+                        ("image", (f"reference-{index}.png", content, "image/png"))
+                        for index, content in enumerate(references)
+                    ],
+                )
+        except httpx.TransportError as error:
+            raise ProxyRequestError(
+                "The image proxy could not be reached",
+                status_code=503,
+                code="proxy_unreachable",
+            ) from error
         try:
             decoded = response.json()
             payload = decoded if isinstance(decoded, dict) else {}
@@ -171,22 +153,18 @@ class DatabricksAppImageProxy:
             detail = payload.get("detail")
             detail = detail if isinstance(detail, dict) else payload
             raise ProxyRequestError(
-                str(detail.get("message") or "OpenAI proxy request failed"),
-                status_code=int(
-                    detail.get("status_code") or response.status_code
-                ),
+                str(detail.get("message") or "Image proxy request failed"),
+                status_code=response.status_code,
                 code=detail.get("code"),
-                body=detail,
             )
-        data = payload.get("data")
-        if not isinstance(data, list) or not data or not data[0].get("b64_json"):
+        if not payload.get("content_base64"):
             raise ProxyRequestError(
-                "OpenAI proxy returned no image data",
-                status_code=502,
+                "The image proxy returned no image data",
                 code="proxy_response_invalid",
             )
-        return ProxyResponse(
-            data=[ProxyImage(str(item["b64_json"])) for item in data],
-            usage=payload.get("usage"),
-            _request_id=payload.get("request_id"),
+        return GeneratedMedia(
+            content=base64.b64decode(payload["content_base64"]),
+            mime_type=str(payload.get("mime_type") or "image/png"),
+            generation_id=str(payload.get("generation_id") or ""),
+            model=model,
         )

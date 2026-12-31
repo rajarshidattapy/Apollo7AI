@@ -270,7 +270,7 @@ class CostSummary(BaseModel):
 
 class ProviderEvent(BaseModel):
     event_id: str
-    provider: Literal["openai", "gemini", "databricks"]
+    provider: Literal["openai", "elevenlabs", "gemini", "databricks"]
     operation: str
     model: str
     request_id: str | None = None

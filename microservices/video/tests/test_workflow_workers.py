@@ -114,7 +114,7 @@ def test_preprocess_generates_versioned_shared_boundaries(tmp_path: Path) -> Non
     assert len(state.provider_events) == 13
     assert sum(event.provider == "databricks" for event in state.provider_events) == 1
     assert state.costs.provider_usage_events == 13
-    assert state.model_versions["image"] == "gpt-image-2"
+    assert state.model_versions["image"] == "gemini-3-pro-image"
     assert state.prompt_version == "video-workflow-v1"
     scene_2 = next(scene for scene in state.scenes if scene.scene_id == "scene_2")
     shared = state.assets[scene_2.asset_ids[1]]

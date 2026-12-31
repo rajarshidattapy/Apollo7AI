@@ -27,11 +27,11 @@ resources:
           sql_warehouse:
             id: ${var.warehouse_id}
             permission: CAN_USE
-        - name: openai-api-key
-          description: OpenAI credential for the private image proxy.
+        - name: elevenlabs-api-key
+          description: ElevenLabs credential for the private image proxy.
           secret:
             scope: ${resources.secret_scopes.character_secrets.name}
-            key: openai_api_key
+            key: elevenlabs_api_key
             permission: READ
         - name: worker-proxy-token
           description: Shared token restricting image proxy calls to the Lakeflow worker.

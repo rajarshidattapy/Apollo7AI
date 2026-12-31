@@ -29,19 +29,17 @@ grid as one compact reference asset. For a two-character shot, use one canonical
 asset per character and reserve the remaining reference slot for the location or
 critical prop.
 
-## Important Gemini model boundary
+## Important video model boundary
 
-The code treats model capabilities as a routing decision:
+All images and video are generated through ElevenLabs. The compiler builds one
+request shape and applies the limits of `ELEVENLABS_VIDEO_MODEL`:
 
-- `gemini_omni` is the default for a short coherent shot. It supports a first
-  frame plus multiple reference images and conversational edits. Its current API
-  does **not** support uploaded audio references or true first-to-last-frame
-  interpolation.
-- `veo` is selected when a last frame is present. Veo 3.1 supports first/last
-  frames and separately supports up to three asset references. The API does not
-  allow reference images in the same request as an input image/last frame, so
-  identity and wardrobe must first be baked into the keyframes.
-- Neither route should pretend that an audio file was used as a generation
+- Veo 3.1 (the default) makes 4, 6, or 8 second clips. Longer shots are rejected
+  and must be split.
+- A start frame, an end frame, or both can anchor a shot. Frames and reference
+  images cannot be combined, so identity and wardrobe must first be baked into
+  the keyframes. Without frames, Veo takes up to three references, only at 8 s.
+- The compiler must not pretend that an audio file was used as a generation
   condition. The compiler converts audio into timed visual beats, then applies the
   final file using `ffmpeg` after video generation. `replace` is safest for exact
   dialogue; `mix` keeps generated ambience quietly under the supplied track.
@@ -69,7 +67,7 @@ start keyframe + optional reachable end keyframe
     │                (character/location reference anchors)
     ├── keyframe QA: identity, wardrobe, props, face count, composition
     ▼
-Gemini Omni Flash or Veo 3.1 video generation
+ElevenLabs video generation
     │
     ├── video QA: identity drift, boundary frames, action/timing, unwanted cuts
     ▼
@@ -130,9 +128,7 @@ Final state: {continuity_out}
 Preserve identity, wardrobe, props, layout, light, and screen direction.
 ```
 
-The implementation adds explicit image-role tags for Gemini Omni Flash and emits
-the correct separate request shapes for Veo image interpolation versus Veo
-reference-image generation.
+The implementation sends either start/end frames or reference images, never both.
 
 ## API and CLI
 
@@ -151,7 +147,7 @@ curl -X POST http://localhost:8001/api/video/scenes/planning-prompt \
   --data @examples/midnight_melody_planning_request.json
 ```
 
-Or call Gemini and receive the typed shot plan directly:
+Or call the LLM and receive the typed shot plan directly:
 
 ```bash
 curl -X POST http://localhost:8001/api/video/scenes/plan \
@@ -179,7 +175,7 @@ python -m app.video_cli planning-prompt \
   examples/midnight_melody_planning_request.json \
   --output out/planning_prompt.json
 
-GEMINI_API_KEY=... python -m app.video_cli plan-scene \
+OPENAI_API_KEY=... python -m app.video_cli plan-scene \
   examples/midnight_melody_planning_request.json \
   --output out/planned_scene.json
 
@@ -187,14 +183,14 @@ python -m app.video_cli compile \
   examples/midnight_melody_compile_request.json \
   --output out/compiled_scene.json
 
-GEMINI_API_KEY=... python -m app.video_cli generate-keyframe \
+ELEVENLABS_API_KEY=... python -m app.video_cli generate-keyframe \
   out/compiled_scene.json \
   --shot-id scene-001-shot-001 \
   --frame start \
   --output out/scene-001-shot-001-start.png
 
 # Put the generated frame path into the compile request and compile once more.
-GEMINI_API_KEY=... python -m app.video_cli generate-shot \
+ELEVENLABS_API_KEY=... python -m app.video_cli generate-shot \
   out/compiled_scene.json \
   --shot-id scene-001-shot-001 \
   --output out/scene-001-shot-001-raw.mp4
@@ -253,7 +249,5 @@ on one longer prompt:
   speech motion is best handled by direct audio-conditioned models, especially
   when whole-body gesture and identity both matter.
 
-Current provider behavior is based on Google's
-[Gemini video overview](https://ai.google.dev/gemini-api/docs/video),
-[Gemini Omni Flash guide](https://ai.google.dev/gemini-api/docs/omni), and
-[Veo 3.1 guide](https://ai.google.dev/gemini-api/docs/veo).
+Current provider behavior is based on the
+[ElevenLabs image and video API](https://elevenlabs.io/docs/api-reference/flows/video/create).

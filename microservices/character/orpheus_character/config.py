@@ -4,7 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_MODEL = "gpt-image-2-2026-04-21"
+from .elevenlabs_flows import DEFAULT_IMAGE_MODEL
+
 DEFAULT_PROMPT_VERSION = "character-v1"
 
 
@@ -28,8 +29,8 @@ class Settings:
     secret_key: str
     max_upload_bytes: int = 20 * 1024 * 1024
     max_image_edge: int = 4096
-    openai_attempts: int = 3
-    openai_concurrency: int = 3
+    image_attempts: int = 3
+    image_concurrency: int = 3
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -69,10 +70,10 @@ class Settings:
                 "CHARACTER_DATABRICKS_COSTS_TABLE",
                 f"{table_prefix}.character_databricks_costs",
             ),
-            model=_env("OPENAI_IMAGE_MODEL", DEFAULT_MODEL),
+            model=_env("ELEVENLABS_IMAGE_MODEL", DEFAULT_IMAGE_MODEL),
             prompt_version=_env("CHARACTER_PROMPT_VERSION", DEFAULT_PROMPT_VERSION),
-            secret_scope=_env("OPENAI_SECRET_SCOPE", "orpheus_character_secrets"),
-            secret_key=_env("OPENAI_SECRET_KEY", "openai_api_key"),
+            secret_scope=_env("ELEVENLABS_SECRET_SCOPE", "orpheus_character_secrets"),
+            secret_key=_env("ELEVENLABS_SECRET_KEY", "elevenlabs_api_key"),
         )
 
     def require_app_runtime(self) -> None:

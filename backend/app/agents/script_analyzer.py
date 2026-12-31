@@ -13,7 +13,7 @@ from app.domain.screenplay import (
     ScreenplayParameters,
     TensionPeak,
 )
-from app.integrations.llm.client import is_openai_configured
+from app.integrations.llm.client import is_llm_configured
 from app.integrations.llm.structured_output import complete_structured
 from app.models.orm import AgentRunORM, ScriptAnalysisORM
 
@@ -29,12 +29,12 @@ class ScriptAnalyzerAgent:
         target_audience = context.inputs.get("target_audience", "general")
         target_duration = context.inputs.get("target_duration_seconds", 180)
 
-        if is_openai_configured():
-            return await self._run_openai(script_text, title, target_audience, target_duration)
+        if is_llm_configured():
+            return await self._run_llm(script_text, title, target_audience, target_duration)
 
         return self._run_mock(script_text, title)
 
-    async def _run_openai(
+    async def _run_llm(
         self,
         script_text: str,
         title: str,

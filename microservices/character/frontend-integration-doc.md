@@ -131,7 +131,7 @@ curl --silent --show-error --fail-with-body \
   jq
 ```
 
-Returns every OpenAI attempt, usage tokens, pricing snapshot, per-call cost, and current Databricks reconciliation state.
+Returns every generation attempt and current Databricks reconciliation state.
 
 ---
 
@@ -211,7 +211,7 @@ The response should contain:
 }
 ```
 
-It returns the existing `job_id` and does **not** create additional OpenAI generation spend.
+It returns the existing `job_id` and does **not** create additional generation spend.
 
 ---
 

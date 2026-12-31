@@ -49,6 +49,7 @@ from app.integrations.media_service.cinematic_audio_service import (
     CinematicAudioServiceClient,
     cinematic_audio_service_client,
 )
+from app.integrations.media_service.cinematic_providers import VIDEO_PROVIDER_ID
 from app.integrations.media_service.cinematic_render import local_cinematic_renderer
 from app.integrations.media_service.cinematic_video_service import (
     CinematicVideoServiceClient,
@@ -56,6 +57,7 @@ from app.integrations.media_service.cinematic_video_service import (
     VideoServicePackage,
     cinematic_video_service_client,
 )
+from app.integrations.media_service.elevenlabs_flows import ElevenLabsError
 from app.models.orm import (
     MediaAssetORM,
     ProductionApprovalORM,
@@ -506,7 +508,7 @@ class CinematicProductionService:
             stage=stage,
             operation=operation,
             status="queued",
-            provider="openai",
+            provider="orpheus",
             purpose="orchestration",
             idempotency_key=f"{project.id}:{operation}:{uuid4()}",
             input_payload={
@@ -939,8 +941,8 @@ class CinematicProductionService:
                 ArtifactKind.VISUAL_BIBLE,
             )
         )
-        if self.settings.cinematic_media_mode == "openai":
-            self._require_service_resources("OPENAI_API_KEY")
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            self._require_service_resources("ELEVENLABS_API_KEY")
         else:
             self._require_service_resources(
                 "MEDIA_SERVICE_TOKEN",
@@ -994,7 +996,7 @@ class CinematicProductionService:
                 mime_type=image.mime_type,
                 metadata={
                     **metadata,
-                    "provider": "gpt_image_2",
+                    "provider": "elevenlabs_image",
                     "model": image.model,
                     "request_id": image.request_id,
                     "usage": image.usage,
@@ -1003,7 +1005,7 @@ class CinematicProductionService:
             )
         if kind == ArtifactKind.CHARACTER:
             sheet_image = generated[-1][1]
-            if self.settings.cinematic_media_mode == "openai":
+            if self.settings.cinematic_media_mode == "elevenlabs":
                 angle_grid = await self.asset_client.generate_image(
                     prompt=(
                         f"Create a cinematic six-angle turnaround grid for {model.name}. "
@@ -1029,7 +1031,7 @@ class CinematicProductionService:
                     mime_type=angle_grid.mime_type,
                     metadata={
                         **metadata,
-                        "provider": "gpt_image_2",
+                        "provider": "elevenlabs_image",
                         "model": angle_grid.model,
                         "request_id": angle_grid.request_id,
                         "revision": revision,
@@ -1039,7 +1041,7 @@ class CinematicProductionService:
                     project,
                     stage=ProductionStage.WORLD_REVIEW,
                     operation="prepare_character_reference",
-                    provider="gpt_image_2",
+                    provider="elevenlabs_image",
                     purpose=GenerationPurpose.KEYFRAME,
                     input_payload={
                         "character_id": model.entity_id,
@@ -1054,7 +1056,7 @@ class CinematicProductionService:
                 }
                 session.add(task)
                 model.provider_job_id = (
-                    angle_grid.request_id or f"openai:{metadata['sha256'][:24]}"
+                    angle_grid.request_id or f"elevenlabs:{metadata['sha256'][:24]}"
                 )
                 model.reference_status = "approved"
                 model.angle_grid_url = self._world_asset_url(
@@ -1325,7 +1327,7 @@ class CinematicProductionService:
         if self.settings.cinematic_media_mode == "services":
             await self._sync_character_reference(session, project)
             await self._sync_remote_video(session, project)
-        elif self.settings.cinematic_media_mode == "openai":
+        elif self.settings.cinematic_media_mode == "elevenlabs":
             await self._sync_remote_video(session, project)
         await self._advance_autopilot_until_blocked(session, project)
         await session.flush()
@@ -1446,6 +1448,7 @@ class CinematicProductionService:
                 job_id=job_id,
                 asset_id=asset_id,
                 version=version,
+                provider_videos=remote_state.get("provider_videos"),
             )
         except (httpx.HTTPError, RuntimeError, ValueError) as error:
             raise self._provider_app_error(
@@ -1498,12 +1501,12 @@ class CinematicProductionService:
             await self._create_voices(session, project)
             target = ProductionStage.VOICE_REVIEW
         elif gate == ApprovalGate.VOICE:
-            if self.settings.cinematic_media_mode in {"services", "openai"}:
+            if self.settings.cinematic_media_mode in {"services", "elevenlabs"}:
                 await self._prepare_audio(session, project)
             await self._create_storyboard(session, project)
             target = ProductionStage.STORYBOARD_REVIEW
         elif gate == ApprovalGate.STORYBOARD:
-            if self.settings.cinematic_media_mode in {"services", "openai"}:
+            if self.settings.cinematic_media_mode in {"services", "elevenlabs"}:
                 remote_task = await self._remote_video_task(session, project.id)
                 if remote_task and remote_task.status == "awaiting_approval":
                     await self._approve_remote_anchors(
@@ -1530,7 +1533,7 @@ class CinematicProductionService:
             else:
                 raise AppError(
                     code="CINEMATIC_MEDIA_MODE_INVALID",
-                    message="Cinematic media must use the OpenAI provider.",
+                    message="Cinematic media must use the ElevenLabs provider.",
                     status_code=503,
                 )
         elif gate == ApprovalGate.FINAL_CUT:
@@ -1642,8 +1645,8 @@ class CinematicProductionService:
         project: ProjectORM,
         world: WorldDraft,
     ) -> None:
-        if self.settings.cinematic_media_mode == "openai":
-            self._require_service_resources("OPENAI_API_KEY")
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            self._require_service_resources("ELEVENLABS_API_KEY")
         else:
             self._require_service_resources(
                 "MEDIA_SERVICE_TOKEN",
@@ -1765,7 +1768,7 @@ class CinematicProductionService:
                 mime_type=image.mime_type,
                 metadata={
                     **metadata,
-                    "provider": "gpt_image_2",
+                    "provider": "elevenlabs_image",
                     "model": image.model,
                     "request_id": image.request_id,
                     "usage": image.usage,
@@ -1777,7 +1780,7 @@ class CinematicProductionService:
             character_sheets,
             strict=True,
         ):
-            if self.settings.cinematic_media_mode == "openai":
+            if self.settings.cinematic_media_mode == "elevenlabs":
                 try:
                     angle_grid = await generate_image(
                         prompt=(
@@ -1813,7 +1816,7 @@ class CinematicProductionService:
                     mime_type=angle_grid.mime_type,
                     metadata={
                         **metadata,
-                        "provider": "gpt_image_2",
+                        "provider": "elevenlabs_image",
                         "model": angle_grid.model,
                         "request_id": angle_grid.request_id,
                         "usage": angle_grid.usage,
@@ -1823,7 +1826,7 @@ class CinematicProductionService:
                     project,
                     stage=ProductionStage.WORLD_REVIEW,
                     operation="prepare_character_reference",
-                    provider="gpt_image_2",
+                    provider="elevenlabs_image",
                     purpose=GenerationPurpose.KEYFRAME,
                     input_payload={
                         "character_id": character.entity_id,
@@ -1838,7 +1841,7 @@ class CinematicProductionService:
                 }
                 session.add(task)
                 character.provider_job_id = (
-                    angle_grid.request_id or f"openai:{metadata['sha256'][:24]}"
+                    angle_grid.request_id or f"elevenlabs:{metadata['sha256'][:24]}"
                 )
                 character.reference_status = "approved"
                 character.preview_url = self._world_asset_url(
@@ -2052,7 +2055,7 @@ class CinematicProductionService:
                     status_code=409,
                 )
             return
-        if self.settings.cinematic_media_mode not in {"services", "openai"}:
+        if self.settings.cinematic_media_mode not in {"services", "elevenlabs"}:
             return
         if gate == ApprovalGate.WORLD:
             if self.settings.cinematic_media_mode == "services":
@@ -2245,8 +2248,9 @@ class CinematicProductionService:
         profile = project.production_profile or {}
         if profile.get("narration_mode") == "silent":
             return
-        if self.settings.cinematic_media_mode == "openai":
-            self._require_service_resources("OPENAI_API_KEY")
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            if not self.settings.sarvam_api_key:
+                self._require_service_resources("ELEVENLABS_API_KEY")
         else:
             self._require_service_resources("AUDIO_SERVICE_TOKEN")
         script = CinematicScript.model_validate(
@@ -2278,11 +2282,7 @@ class CinematicProductionService:
             project,
             stage=ProductionStage.VOICE_REVIEW,
             operation="render_cinematic_audio",
-            provider=(
-                "openai_tts"
-                if self.settings.cinematic_media_mode == "openai"
-                else "elevenlabs"
-            ),
+            provider="elevenlabs",
             purpose=GenerationPurpose.FINAL,
             input_payload={
                 "request_sha256": request_sha256,
@@ -2294,7 +2294,7 @@ class CinematicProductionService:
         try:
             render = await self.audio_client.render(
                 script=audio_script,
-                music=self.settings.cinematic_media_mode != "openai",
+                music=self.settings.cinematic_media_mode != "elevenlabs",
             )
             if render.content is not None:
                 audio_content, audio_mime = render.content, render.mime_type
@@ -2310,6 +2310,7 @@ class CinematicProductionService:
                 error,
             ) from error
 
+        task.provider = render.provider
         audio_suffix = ".wav" if "wav" in audio_mime else ".mp3"
         audio_path, audio_metadata = await asyncio.to_thread(
             local_cinematic_renderer.write_asset,
@@ -2328,11 +2329,7 @@ class CinematicProductionService:
             mime_type=audio_mime,
             metadata={
                 **audio_metadata,
-                "provider": (
-                    "openai_tts"
-                    if self.settings.cinematic_media_mode == "openai"
-                    else "elevenlabs"
-                ),
+                "provider": render.provider,
                 "provider_job_id": render.job_id,
                 "duration_seconds": render.duration_seconds,
                 "has_music": render.has_music,
@@ -2344,11 +2341,7 @@ class CinematicProductionService:
             ArtifactKind.AUDIO,
             "project",
             {
-                "provider": (
-                    "openai_tts"
-                    if self.settings.cinematic_media_mode == "openai"
-                    else "elevenlabs"
-                ),
+                "provider": render.provider,
                 "provider_job_id": render.job_id,
                 "duration_seconds": render.duration_seconds,
                 "has_music": render.has_music,
@@ -2421,8 +2414,8 @@ class CinematicProductionService:
         *,
         retry_token: str | None = None,
     ) -> None:
-        if self.settings.cinematic_media_mode == "openai":
-            self._require_service_resources("OPENAI_API_KEY")
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            self._require_service_resources("ELEVENLABS_API_KEY")
         else:
             self._require_service_resources("MEDIA_SERVICE_TOKEN")
         package = await self._compile_provider_package(session, project)
@@ -2456,8 +2449,8 @@ class CinematicProductionService:
             stage=ProductionStage.PREVIEW_GENERATION,
             operation="orchestrate_remote_video",
             provider=(
-                "sora_2_pro"
-                if self.settings.cinematic_media_mode == "openai"
+                "elevenlabs_video"
+                if self.settings.cinematic_media_mode == "elevenlabs"
                 else "orpheus_video_service"
             ),
             purpose=GenerationPurpose.FINAL,
@@ -2497,7 +2490,7 @@ class CinematicProductionService:
             "status": str(accepted.get("status") or "accepted"),
             "status_url": accepted.get("status_url"),
             "provider_id": package.provider_id,
-            "openai_videos": accepted.get("openai_videos") or [],
+            "provider_videos": accepted.get("provider_videos") or [],
             "trim_plan": [item.model_dump(mode="json") for item in package.trim_plan],
             "target_duration_seconds": package.target_duration_seconds,
             "generation_duration_seconds": package.generation_duration_seconds,
@@ -2805,10 +2798,10 @@ class CinematicProductionService:
             task.error = "Remote video task has no provider job ID."
             return
         try:
-            if self.settings.cinematic_media_mode == "openai":
+            if self.settings.cinematic_media_mode == "elevenlabs":
                 state = await self.video_client.status(
                     job_id,
-                    openai_videos=output.get("openai_videos") or [],
+                    provider_videos=output.get("provider_videos") or [],
                 )
             else:
                 state = await self.video_client.status(job_id)
@@ -2824,8 +2817,8 @@ class CinematicProductionService:
             **output,
             "status": remote_status,
             "remote_state": state,
-            "openai_videos": state.get("openai_videos")
-            or output.get("openai_videos")
+            "provider_videos": state.get("provider_videos")
+            or output.get("provider_videos")
             or [],
         }
         costs = state.get("costs") or {}
@@ -3063,12 +3056,12 @@ class CinematicProductionService:
         asset = (state.get("assets") or {}).get(asset_id) or {}
         version = int(asset.get("current_version") or 1)
         try:
-            if self.settings.cinematic_media_mode == "openai":
+            if self.settings.cinematic_media_mode == "elevenlabs":
                 video_content, video_mime = await self.video_client.asset(
                     job_id=job_id,
                     asset_id=str(asset_id),
                     version=version,
-                    openai_videos=state.get("openai_videos") or [],
+                    provider_videos=state.get("provider_videos") or [],
                 )
             else:
                 video_content, video_mime = await self.video_client.asset(
@@ -3108,7 +3101,7 @@ class CinematicProductionService:
                 **source_metadata,
                 "provider": str(
                     (task.output_payload or {}).get("provider_id")
-                    or settings.cinematic_video_provider
+                    or VIDEO_PROVIDER_ID
                 ),
                 "provider_job_id": job_id,
                 "provider_asset_id": asset_id,
@@ -3153,7 +3146,7 @@ class CinematicProductionService:
         final_artifacts: list[ProductionArtifactORM] = []
         video_provider_id = str(
             (task.output_payload or {}).get("provider_id")
-            or settings.cinematic_video_provider
+            or VIDEO_PROVIDER_ID
         )
         for shot in shots:
             remote_scene = scene_by_id.get(shot.entity_id, {})
@@ -3424,6 +3417,10 @@ class CinematicProductionService:
     def _provider_app_error(message: str, error: Exception) -> AppError:
         response = getattr(error, "response", None)
         status_code = getattr(response, "status_code", None)
+        if isinstance(error, ElevenLabsError):
+            # Tells the user about fixable causes such as a missing paid plan.
+            message = f"{message} {error}"
+            status_code = error.status_code
         return AppError(
             code="CINEMATIC_PROVIDER_ERROR",
             message=message,

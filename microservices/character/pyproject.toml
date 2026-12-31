@@ -11,7 +11,6 @@ dependencies = [
   "databricks-sdk>=0.52,<1",
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
-  "openai>=1.109,<3",
   "opentelemetry-api>=1.27,<2",
   "Pillow>=11,<13",
   "pydantic>=2.10,<3",
@@ -43,5 +42,5 @@ addopts = "-q"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
-  "integration: requires a deployed Databricks workspace and spends OpenAI credit",
+  "integration: requires a deployed Databricks workspace and spends ElevenLabs credit",
 ]

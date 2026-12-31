@@ -7,3 +7,5 @@
 .local-e2e-output/
 .local-e2e-storage/
 .actual-api-output/
+.env
+.env.local

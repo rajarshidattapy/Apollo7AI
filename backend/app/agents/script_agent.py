@@ -12,7 +12,7 @@ from app.agents.prompts.screenplay_prompts import (
     TWEAK_USER_TEMPLATE,
 )
 from app.domain.screenplay import Screenplay, ScreenplayParameters, ScriptAnalysis
-from app.integrations.llm.client import is_openai_configured
+from app.integrations.llm.client import is_llm_configured
 from app.integrations.llm.structured_output import complete_json, complete_structured
 from app.models.orm import AgentRunORM, ScreenplayVersionORM
 
@@ -35,13 +35,13 @@ class ScreenplayAgent:
         title = context.inputs.get("title", analysis.primary_genre.title())
         version = context.inputs.get("version", 1)
 
-        if is_openai_configured():
-            return await self._generate_openai(
+        if is_llm_configured():
+            return await self._generate_llm(
                 script_text, analysis, parameters, title, version
             )
         return self._generate_mock(script_text, analysis, parameters, title, version)
 
-    async def _generate_openai(
+    async def _generate_llm(
         self,
         script_text: str,
         analysis: ScriptAnalysis,
@@ -154,13 +154,13 @@ class ScreenplayAgent:
         preserve = context.inputs.get("preserve", [])
         version = context.inputs.get("version", current.version + 1)
 
-        if is_openai_configured():
-            return await self._tweak_openai(
+        if is_llm_configured():
+            return await self._tweak_llm(
                 current, parameters, instruction, preserve, version
             )
         return self._tweak_mock(current, parameters, instruction, version)
 
-    async def _tweak_openai(
+    async def _tweak_llm(
         self,
         current: Screenplay,
         parameters: ScreenplayParameters,

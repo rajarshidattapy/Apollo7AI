@@ -11,7 +11,7 @@ from app.domain.video_gen_prompt import (
     VideoGenPromptLLMOutput,
     VideoGenPromptPackage,
 )
-from app.integrations.llm.client import is_openai_configured
+from app.integrations.llm.client import is_llm_configured
 from app.integrations.llm.structured_output import complete_structured
 
 PROMPT_VERSION = "video_gen_prompt_agent_v1"
@@ -32,8 +32,8 @@ class VideoGenPromptAgent:
         project_id: UUID = context.project_id
         style_bible = context.inputs.get("style_bible") or {}
 
-        if is_openai_configured():
-            result = await self._openai(title, screenplay, style_bible)
+        if is_llm_configured():
+            result = await self._llm(title, screenplay, style_bible)
         else:
             result = self._mock(title, screenplay)
 
@@ -48,7 +48,7 @@ class VideoGenPromptAgent:
             warnings=result.warnings,
         )
 
-    async def _openai(
+    async def _llm(
         self,
         title: str,
         screenplay: dict,

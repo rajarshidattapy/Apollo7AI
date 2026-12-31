@@ -93,7 +93,7 @@ def normalize_generated_bytes(
             opened.load()
             image = _flatten_to_rgb(opened)
     except (UnidentifiedImageError, OSError, SyntaxError) as exc:
-        raise InvalidImage("OpenAI returned invalid image data") from exc
+        raise InvalidImage("The image model returned invalid image data") from exc
 
     fitted = ImageOps.contain(image, size, Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", size, BACKGROUND)

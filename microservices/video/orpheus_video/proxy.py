@@ -34,7 +34,9 @@ class DatabricksProviderProxy:
         proxy_url: str,
         app_name: str,
         worker_token: str,
-        video_model: str = "sora-2-pro",
+        planner_model: str,
+        image_model: str,
+        video_model: str,
         authenticator: DatabricksAppAuthenticator | None = None,
     ):
         if not proxy_url.startswith("https://"):
@@ -45,8 +47,8 @@ class DatabricksProviderProxy:
         self.worker_token = worker_token.strip()
         self.authenticator = authenticator or DatabricksAppAuthenticator(app_name)
         self.model = video_model
-        self.image_model = "gpt-image-2"
-        self.planner_model = "gpt-5.6"
+        self.image_model = image_model
+        self.planner_model = planner_model
 
     def _headers(self) -> dict[str, str]:
         headers = self.authenticator.headers()
@@ -203,12 +205,11 @@ class DatabricksProviderProxy:
 
 
 class ProxyVideoAdapter:
+    provider_name = "elevenlabs"
+
     def __init__(self, proxy: DatabricksProviderProxy):
         self.proxy = proxy
         self.model = proxy.model
-        self.provider_name = (
-            "openai" if proxy.model.startswith("sora-") else "gemini"
-        )
 
     def generate(self, **kwargs: Any) -> GeneratedVideo:
         return self.proxy.generate_video(**kwargs)

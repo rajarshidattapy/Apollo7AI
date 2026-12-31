@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import base64
 import io
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
-from orpheus_character.openai_images import GenerationFailed, OpenAIImageGenerator
+from orpheus_character.elevenlabs_flows import ElevenLabsError, GeneratedMedia
+from orpheus_character.image_generator import GenerationFailed, ImageGenerator
 
 
 def png_bytes() -> bytes:
@@ -17,26 +16,13 @@ def png_bytes() -> bytes:
     return output.getvalue()
 
 
-class StatusError(Exception):
-    def __init__(self, status_code: int, code: str = "server_error"):
-        super().__init__(code)
-        self.status_code = status_code
-        self.code = code
-        self.request_id = "req_failed"
-        self.body = {"code": code}
-
-
-class APITimeoutError(Exception):
-    pass
-
-
 class FakeImages:
     def __init__(self, values):
         self.values = list(values)
         self.calls = 0
         self.kwargs = []
 
-    async def edit(self, **kwargs):
+    async def generate(self, **kwargs):
         self.calls += 1
         self.kwargs.append(kwargs)
         value = self.values.pop(0)
@@ -45,15 +31,12 @@ class FakeImages:
         return value
 
 
-def response():
-    return SimpleNamespace(
-        data=[SimpleNamespace(b64_json=base64.b64encode(png_bytes()).decode())],
-        usage={
-            "input_tokens": 20,
-            "output_tokens": 30,
-            "input_tokens_details": {"text_tokens": 5, "image_tokens": 15},
-        },
-        _request_id="req_success",
+def response(content: bytes | None = None) -> GeneratedMedia:
+    return GeneratedMedia(
+        content=png_bytes() if content is None else content,
+        mime_type="image/png",
+        generation_id="gen_success",
+        model="gemini-3-pro-image",
     )
 
 
@@ -63,7 +46,7 @@ async def test_retries_transient_errors_but_records_every_attempt(
 ) -> None:
     source = tmp_path / "source.png"
     source.write_bytes(png_bytes())
-    images = FakeImages([StatusError(429, "rate_limit"), response()])
+    images = FakeImages([ElevenLabsError("slow down", status_code=429, retryable=True), response()])
     events = []
 
     async def record(event):
@@ -72,10 +55,9 @@ async def test_retries_transient_errors_but_records_every_attempt(
     async def no_sleep(_):
         return None
 
-    generator = OpenAIImageGenerator(
-        api_key="test",
-        model="gpt-image-2-2026-04-21",
-        client=SimpleNamespace(images=images),
+    generator = ImageGenerator(
+        model="gemini-3-pro-image",
+        client=images,
         sleeper=no_sleep,
     )
     value = await generator.edit(
@@ -90,27 +72,24 @@ async def test_retries_transient_errors_but_records_every_attempt(
     assert value
     assert images.calls == 2
     assert [event["status"] for event in events] == ["retrying", "succeeded"]
-    assert events[-1]["cost_usd"] is not None
-    assert images.kwargs[-1]["background"] == "opaque"
-    assert images.kwargs[-1]["quality"] == "medium"
-    assert images.kwargs[-1]["size"] == "1024x1536"
-    assert "moderation" not in images.kwargs[-1]
+    assert events[-1]["provider"] == "elevenlabs"
+    assert events[-1]["request_id"] == "gen_success"
+    assert images.kwargs[-1]["references"] == [source.read_bytes()]
 
 
 @pytest.mark.asyncio
 async def test_does_not_retry_user_or_moderation_errors(tmp_path: Path) -> None:
     source = tmp_path / "source.png"
     source.write_bytes(png_bytes())
-    images = FakeImages([StatusError(400, "moderation_blocked")])
+    images = FakeImages([ElevenLabsError("blocked", status_code=422)])
     events = []
 
     async def record(event):
         events.append(event)
 
-    generator = OpenAIImageGenerator(
-        api_key="test",
-        model="gpt-image-2-2026-04-21",
-        client=SimpleNamespace(images=images),
+    generator = ImageGenerator(
+        model="gemini-3-pro-image",
+        client=images,
     )
     with pytest.raises(GenerationFailed):
         await generator.edit(
@@ -134,9 +113,9 @@ async def test_retries_timeouts_three_times_and_marks_cost_unknown(
     source.write_bytes(png_bytes())
     images = FakeImages(
         [
-            APITimeoutError("timeout"),
-            APITimeoutError("timeout"),
-            APITimeoutError("timeout"),
+            ElevenLabsError("timeout", retryable=True),
+            ElevenLabsError("timeout", retryable=True),
+            ElevenLabsError("timeout", retryable=True),
         ]
     )
     events = []
@@ -147,10 +126,9 @@ async def test_retries_timeouts_three_times_and_marks_cost_unknown(
     async def no_sleep(_):
         return None
 
-    generator = OpenAIImageGenerator(
-        api_key="test",
-        model="gpt-image-2-2026-04-21",
-        client=SimpleNamespace(images=images),
+    generator = ImageGenerator(
+        model="gemini-3-pro-image",
+        client=images,
         sleeper=no_sleep,
     )
     with pytest.raises(GenerationFailed):
@@ -173,19 +151,18 @@ async def test_retries_timeouts_three_times_and_marks_cost_unknown(
 
 
 @pytest.mark.asyncio
-async def test_malformed_success_is_not_retried(tmp_path: Path) -> None:
+async def test_unreadable_image_is_not_retried(tmp_path: Path) -> None:
     source = tmp_path / "source.png"
     source.write_bytes(png_bytes())
-    images = FakeImages([SimpleNamespace(data=[], usage=None)])
+    images = FakeImages([response(b"not an image")])
     events = []
 
     async def record(event):
         events.append(event)
 
-    generator = OpenAIImageGenerator(
-        api_key="test",
-        model="gpt-image-2-2026-04-21",
-        client=SimpleNamespace(images=images),
+    generator = ImageGenerator(
+        model="gemini-3-pro-image",
+        client=images,
     )
     with pytest.raises(GenerationFailed):
         await generator.edit(

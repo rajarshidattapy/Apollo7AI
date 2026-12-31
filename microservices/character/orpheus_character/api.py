@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
-import io
 import json
 import logging
 import os
@@ -29,6 +29,8 @@ from opentelemetry import trace
 from . import __version__
 from .config import Settings
 from .databricks_jobs import DatabricksJobClient, RunSnapshot
+from .elevenlabs_flows import ElevenLabsError
+from .image_generator import ElevenLabsImageClient
 from .imaging import InvalidImage, sanitize_upload
 from .models import (
     AssetLink,
@@ -283,15 +285,11 @@ def create_app(
             "warehouse_configured": bool(runtime_settings.warehouse_id),
         }
 
-    @application.post("/api/internal/openai-images/edit", include_in_schema=False)
-    async def proxy_openai_image_edit(
+    @application.post("/api/internal/images/edit", include_in_schema=False)
+    async def proxy_image_edit(
         image: Annotated[list[UploadFile], File()],
         model: Annotated[str, Form()],
         prompt: Annotated[str, Form()],
-        size: Annotated[str, Form()],
-        quality: Annotated[str, Form()],
-        background: Annotated[str, Form()],
-        output_format: Annotated[str, Form()],
         worker_token: Annotated[
             str | None,
             Header(alias="X-Orpheus-Worker-Token"),
@@ -306,15 +304,11 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
                     "code": "proxy_access_denied",
-                    "message": "OpenAI proxy access denied.",
+                    "message": "Image proxy access denied.",
                 },
             )
         if (
             model != runtime_settings.model
-            or size != "1024x1536"
-            or quality != "medium"
-            or background != "opaque"
-            or output_format != "png"
             or not (1 <= len(image) <= 2)
             or not (1 <= len(prompt) <= 20_000)
         ):
@@ -326,8 +320,8 @@ def create_app(
                 },
             )
 
-        references: list[tuple[str, bytes, str]] = []
-        for index, upload in enumerate(image):
+        references: list[bytes] = []
+        for upload in image:
             content = await upload.read(runtime_settings.max_upload_bytes + 1)
             if not content or len(content) > runtime_settings.max_upload_bytes:
                 raise HTTPException(
@@ -337,79 +331,28 @@ def create_app(
                         "message": "An image reference exceeds the allowed size.",
                     },
                 )
-            references.append(
-                (
-                    upload.filename or f"reference-{index}.png",
-                    content,
-                    upload.content_type or "image/png",
-                )
-            )
+            references.append(content)
 
-        from openai import AsyncOpenAI
-
-        client = AsyncOpenAI(
-            api_key=os.environ["OPENAI_API_KEY"].strip(),
-            timeout=180.0,
-            max_retries=0,
-        )
         try:
-            response = await client.images.edit(
-                model=model,
-                image=[
-                    (name, io.BytesIO(content), content_type)
-                    for name, content, content_type in references
-                ],
-                prompt=prompt,
-                size=size,
-                quality=quality,
-                background=background,
-                output_format=output_format,
-            )
-        except Exception as error:  # noqa: BLE001 - provider boundary
-            provider_status = getattr(error, "status_code", None)
-            provider_body = getattr(error, "body", None)
-            provider_body = (
-                provider_body if isinstance(provider_body, dict) else {}
-            )
-            status_code = (
-                int(provider_status)
-                if isinstance(provider_status, int)
-                else status.HTTP_502_BAD_GATEWAY
-            )
+            generated = await ElevenLabsImageClient(
+                os.getenv("ELEVENLABS_API_KEY", "")
+            ).generate(model=model, prompt=prompt, references=references)
+        except ElevenLabsError as error:
+            LOGGER.warning("ElevenLabs image generation failed: %s", error)
             return JSONResponse(
-                status_code=status_code,
+                status_code=error.status_code or status.HTTP_502_BAD_GATEWAY,
                 content={
                     "detail": {
-                        "type": type(error).__name__,
-                        "code": (
-                            provider_body.get("code")
-                            or getattr(error, "code", None)
-                        ),
-                        "provider_error_type": provider_body.get("type"),
-                        "provider_param": provider_body.get("param"),
-                        "status_code": provider_status,
+                        "code": error.code,
                         "message": "The upstream image generation request failed.",
                     }
                 },
             )
-        finally:
-            await client.close()
-
-        usage = getattr(response, "usage", None)
-        usage_json = (
-            usage.model_dump(exclude_none=True)
-            if hasattr(usage, "model_dump")
-            else usage
-        )
         return JSONResponse(
             content={
-                "data": [
-                    {"b64_json": item.b64_json}
-                    for item in response.data
-                    if item.b64_json
-                ],
-                "usage": usage_json,
-                "request_id": getattr(response, "_request_id", None),
+                "content_base64": base64.b64encode(generated.content).decode("ascii"),
+                "mime_type": generated.mime_type,
+                "generation_id": generated.generation_id,
             }
         )
 

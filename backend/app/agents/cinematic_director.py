@@ -16,7 +16,7 @@ from app.domain.production import (
     PropSpec,
     VisualBible,
 )
-from app.integrations.llm.client import is_openai_configured
+from app.integrations.llm.client import is_llm_configured
 from app.integrations.llm.structured_output import complete_structured
 
 T = TypeVar("T", bound=BaseModel)
@@ -251,7 +251,7 @@ class CinematicDirector:
         prompt_version: str,
         fallback: Callable[[], T],
     ) -> DirectorDraft[T]:
-        if not is_openai_configured():
+        if not is_llm_configured():
             return DirectorDraft(
                 value=fallback(),
                 model="deterministic-local",
@@ -264,7 +264,7 @@ class CinematicDirector:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 output_model=output_model,
-                model=settings.openai_reasoning_model,
+                model=settings.reasoning_model,
             )
             return DirectorDraft(
                 value=value,

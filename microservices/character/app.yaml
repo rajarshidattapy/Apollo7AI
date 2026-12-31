@@ -15,12 +15,12 @@ env:
     valueFrom: character-assets
   - name: DATABRICKS_WAREHOUSE_ID
     valueFrom: analytics-warehouse
-  - name: OPENAI_API_KEY
-    valueFrom: openai-api-key
+  - name: ELEVENLABS_API_KEY
+    valueFrom: elevenlabs-api-key
   - name: WORKER_PROXY_TOKEN
     valueFrom: worker-proxy-token
-  - name: OPENAI_IMAGE_MODEL
-    value: gpt-image-2-2026-04-21
+  - name: ELEVENLABS_IMAGE_MODEL
+    value: gemini-3-pro-image
   - name: CHARACTER_PROMPT_VERSION
     value: character-v1
   - name: OTEL_TRACES_SAMPLER

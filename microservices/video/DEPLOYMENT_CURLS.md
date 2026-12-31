@@ -195,9 +195,9 @@ curl --silent --show-error \
   jq
 ```
 
-With the currently configured Gemini project, approval queues Lakeflow but Veo
-returns `gemini_access_denied`. Use a Veo-enabled project before expecting an
-MP4.
+Generation needs an ElevenLabs key with image and video API access (Pro plan or
+above). Otherwise approval queues Lakeflow but the clip fails with an
+`elevenlabs_*` error code.
 
 ## Retry a critic-rejected scene
 

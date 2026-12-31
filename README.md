@@ -4,7 +4,9 @@
 
 Not an AI video generator. Not a generative dashboard. A supervised production house where you sit in the Director's chair, approve creative locks, and ship a finished master.
 
-> Repo/codename: **OrpheusAI** · Product/UI brand: **Apollo7**
+Demo: [https://youtu.be/Gf0lm0jZH7o](https://youtu.be/Gf0lm0jZH7o)
+
+Deployed link: [https://orpheusai-eight.vercel.app](https://orpheusai-eight.vercel.app/)
 
 ![Apollo7 landing](public/landing.png)
 
@@ -104,8 +106,8 @@ An optional RunPod-hosted TRIBE v2 service predicts fMRI-like cortical response 
 │ Character svc  │            │  Video service   │          │  Audio service   │
 │ :8003          │            │  :8004           │          │  ElevenLabs      │
 │ normalize +    │            │  plan · keyframes│          │  dialogue, music │
-│ 8-angle grid   │            │  Sora 2 Pro /Veo │          │  SRT, cue sheet  │
-│ GPT Image 2    │            │  critic · assemble│         │                  │
+│ 8-angle grid   │            │  ElevenLabs video│          │  SRT, cue sheet  │
+│ ElevenLabs img │            │  critic · assemble│         │                  │
 └────────────────┘            └────────┬─────────┘          └──────────────────┘
                                        │
                                        ▼
@@ -188,7 +190,8 @@ Each stage produces a programmatic artifact and, where marked, waits on a human 
 | Mode | Behaviour |
 |---|---|
 | `CINEMATIC_MEDIA_MODE=local` | Renders an honest slate master (H.264/AAC), marked `not_for_publication`. For end-to-end workflow testing — never presented as generated footage. |
-| `CINEMATIC_MEDIA_MODE=services` | The publication path: GPT Image identity/world plates → character normalization → ElevenLabs performance → provider compile → keyframe gate → per-scene generation + critique → conform, mix, deliver. |
+| `CINEMATIC_MEDIA_MODE=elevenlabs` | Default. The backend calls ElevenLabs directly for images, video and speech, with Sarvam as the speech fallback. |
+| `CINEMATIC_MEDIA_MODE=services` | The microservice path: ElevenLabs identity/world plates → character normalization → ElevenLabs performance → provider compile → keyframe gate → per-scene generation + critique → conform, mix, deliver. |
 
 Deterministic creative drafts exist **only** in local development. Staging and production fail rather than silently substituting mock creative work.
 
@@ -238,7 +241,7 @@ cd backend
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env               # fill DATABASE_URL, OPENAI_API_KEY, CLERK_*
+cp .env.example .env               # fill DATABASE_URL, OPENAI_*, ELEVENLABS_API_KEY, CLERK_*
 
 docker compose up -d               # Postgres :5432 + Redis :6379
 alembic upgrade head
@@ -302,11 +305,20 @@ uv pip install -e . && set -a && source .env && set +a && orpheus-audio
 | Variable | Purpose |
 |---|---|
 | `DATABASE_URL` | Postgres — Lakebase or local (`postgresql+asyncpg://…`) |
-| `OPENAI_API_KEY` | Story / screenplay / director agents |
+| `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` | Story / screenplay / director agents. Any OpenAI-compatible provider: its base URL, its key, one of its models |
+| `ELEVENLABS_API_KEY` | All image and video generation, and speech (Pro plan or above) |
 | `CLERK_SECRET_KEY` | Clerk secret (`sk_…`) for protected routes |
 | `CLERK_JWT_KEY` | PEM public key — networkless JWT verification |
 | `CLERK_AUTHORIZED_PARTIES` | Allowed frontend origins (validates JWT `azp`) |
 | `CORS_ORIGINS` | Defaults include `http://localhost:3000` |
+
+**Optional**
+
+| Variable | Purpose |
+|---|---|
+| `SARVAM_API_KEY` | Speech fallback when ElevenLabs has no key or fails |
+| `ELEVENLABS_IMAGE_MODEL` / `ELEVENLABS_VIDEO_MODEL` | Default `gemini-3-pro-image` / `veo-3.1-fast-generate-001` |
+| `OPENAI_REASONING_MODEL` / `OPENAI_SCREENPLAY_MODEL` | Use a different model for one job |
 
 **Media services**
 
@@ -314,7 +326,7 @@ uv pip install -e . && set -a && source .env && set +a && orpheus-audio
 |---|---|
 | `MEDIA_SERVICE_BASE_URL` / `_TOKEN` | Video service |
 | `CHARACTER_SERVICE_BASE_URL` / `_TOKEN` | Character normalization |
-| `AUDIO_SERVICE_BASE_URL` / `_TOKEN` | ElevenLabs audio service |
+| `AUDIO_SERVICE_BASE_URL` / `_TOKEN` | Audio service (ElevenLabs, Sarvam fallback) |
 | `MEDIA_WEBHOOK_SECRET` | HMAC for `POST /v1/webhooks/media` |
 | `CINEMATIC_WORKER_PROXY_TOKEN` | Internal worker secret |
 
@@ -322,21 +334,20 @@ uv pip install -e . && set -a && source .env && set +a && orpheus-audio
 
 | Variable | Purpose |
 |---|---|
-| `CINEMATIC_MEDIA_MODE` | `local` \| `services` |
-| `CINEMATIC_VIDEO_PROVIDER` | `sora_2_pro` \| `veo_3_1` |
+| `CINEMATIC_MEDIA_MODE` | `elevenlabs` (default) \| `services` |
 | `CINEMATIC_ORCHESTRATOR_POLL_SECONDS` / `_MAX_SECONDS` | Tuned to provider latency; a timeout never cancels provider work |
 | `REDIS_URL` | Durable orchestration (falls back to API-driven sync) |
 | `OBJECT_STORAGE_*` | Empty endpoint → local `./storage` |
 
 ### Video service
 
-`VIDEO_GENERATION_PROVIDER` (`sora` \| `gemini`), `OPENAI_VIDEO_MODEL=sora-2-pro`, `OPENAI_VIDEO_SIZE=1920x1080`, `OPENAI_VIDEO_USE_INPUT_REFERENCE=false`.
+`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` (planner and critic; the model must accept images), `ELEVENLABS_API_KEY`, `ELEVENLABS_VIDEO_MODEL`, `ELEVENLABS_VIDEO_RESOLUTION=1080p`.
 
-Server-owned model defaults — recorded by the workflow, never selectable from the browser: `gpt-5.6`, `gpt-image-2`, `gpt-4o-transcribe`, `sora-2-pro`.
+Server-owned model defaults — recorded by the workflow, never selectable from the browser: `gpt-5.6`, `gemini-3-pro-image`, `scribe_v2`, `veo-3.1-fast-generate-001`.
 
 ### Audio service
 
-`ELEVENLABS_API_KEY` (stays inside the service), `ELEVENLABS_VOICE_MAP_JSON` (production voice lock), `ELEVENLABS_DEFAULT_VOICE_ID`. Fictional stock/generated voices are the default; **voice cloning is opt-in and requires recorded consent**.
+`ELEVENLABS_API_KEY` and `SARVAM_API_KEY` (stay inside the service; Sarvam speaks when ElevenLabs cannot), `ELEVENLABS_VOICE_MAP_JSON` (production voice lock), `ELEVENLABS_DEFAULT_VOICE_ID`. Fictional stock/generated voices are the default; **voice cloning is opt-in and requires recorded consent**.
 
 ---
 
@@ -452,7 +463,7 @@ databricks bundle run -t dev video_schema_bootstrap
 databricks bundle run -t dev video_app
 ```
 
-Lakeflow workers receive an App-audience token and a narrow proxy token — never OpenAI or Gemini credentials. The App is the only provider egress point, and its internal provider routes are omitted from OpenAPI. An hourly cost reconciler joins recorded Lakeflow run IDs to `system.billing.usage` / `list_prices` and writes list-price cost back into the immutable workflow state (paused in dev, enabled in prod).
+Lakeflow workers receive an App-audience token and a narrow proxy token — never LLM or ElevenLabs credentials. The App is the only provider egress point, and its internal provider routes are omitted from OpenAPI. An hourly cost reconciler joins recorded Lakeflow run IDs to `system.billing.usage` / `list_prices` and writes list-price cost back into the immutable workflow state (paused in dev, enabled in prod).
 
 ### Production checklist
 
@@ -486,7 +497,7 @@ Lakeflow workers receive an App-audience token and a narrow proxy token — neve
 
 ## Security notes
 
-- Provider keys (OpenAI, Gemini, ElevenLabs) live **only** in the secret scope of the service that calls the provider. Never in the backend, frontend bundle, request JSON, bundle variables, worker parameters, or smoke-client arguments.
+- Provider keys (LLM, ElevenLabs, Sarvam) live **only** in the environment or secret scope of the service that calls the provider. Never in the frontend bundle, request JSON, bundle variables, worker parameters, or smoke-client arguments.
 - Rotate any key ever pasted into chat, terminal output, or source history.
 - `CLERK_SECRET_KEY` must never reach the browser. Spoofable headers like `X-User-Id` are not accepted as authentication.
 - Browser-visible assets always go through an authenticated service endpoint. Unity Catalog paths and credentials are never sent to the client.
@@ -494,6 +505,4 @@ Lakeflow workers receive an App-audience token and a narrow proxy token — neve
 
 ### Provider risk
 
-OpenAI has announced that Sora 2, Sora 2 Pro, and the Videos API shut down on **24 September 2026**, with no listed replacement. The adapter sits behind a provider boundary on purpose — Sora-specific state is deliberately kept out of project and approval objects, and `CINEMATIC_VIDEO_PROVIDER` / `VIDEO_GENERATION_PROVIDER` switch to the Veo 3.1 route without changing project, approval, asset, or delivery contracts.
-
-The current Sora API also rejects input images containing human faces, so human-character films use text-conditioned generation plus post-generation anchor/identity criticism (`OPENAI_VIDEO_USE_INPUT_REFERENCE=false`). Verified non-human productions may enable it.
+All images and video come from ElevenLabs, which hosts several underlying models. Switch between them with `ELEVENLABS_IMAGE_MODEL` and `ELEVENLABS_VIDEO_MODEL` without changing project, approval, asset, or delivery contracts. ByteDance (Seedance/Seedream) models are off for API use until ElevenLabs approves them.

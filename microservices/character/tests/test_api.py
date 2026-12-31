@@ -3,12 +3,14 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from orpheus_character.api import create_app
 from orpheus_character.config import Settings
 from orpheus_character.databricks_jobs import RunSnapshot
+from orpheus_character.elevenlabs_flows import ElevenLabsError, GeneratedMedia
 from orpheus_character.storage import VolumeStore, asset_metadata, atomic_write_json
 
 
@@ -66,7 +68,7 @@ def settings(tmp_path: Path) -> Settings:
         jobs_table="catalog.schema.character_jobs",
         events_table="catalog.schema.character_generation_events",
         databricks_costs_table="catalog.schema.character_databricks_costs",
-        model="gpt-image-2-2026-04-21",
+        model="gemini-3-pro-image",
         prompt_version="character-v1",
         secret_scope="scope",
         secret_key="key",
@@ -293,3 +295,40 @@ def test_uncertain_submission_recovers_with_same_idempotency_token(
         assert recovered.json()["job_id"] == job_id
         assert recovered.json()["idempotent_replay"] is True
         assert set(jobs.attempted_tokens) == {job_id}
+
+
+def test_image_proxy_generates_with_elevenlabs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    class FakeImageClient:
+        def __init__(self, api_key: str):
+            assert api_key == "eleven-key"
+
+        async def generate(self, **kwargs) -> GeneratedMedia:
+            calls.append(kwargs)
+            if kwargs["prompt"] == "no plan":
+                raise ElevenLabsError("Upgrade", code="elevenlabs_plan", status_code=402)
+            return GeneratedMedia(b"image", "image/png", "gen-1", kwargs["model"])
+
+    monkeypatch.setattr("orpheus_character.api.ElevenLabsImageClient", FakeImageClient)
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "eleven-key")
+    monkeypatch.setenv("WORKER_PROXY_TOKEN", "worker-token")
+    client = TestClient(create_app(settings=settings(tmp_path)))
+
+    def post(prompt: str, token: str = "worker-token"):
+        return client.post(
+            "/api/internal/images/edit",
+            headers={"X-Orpheus-Worker-Token": token},
+            data={"model": "gemini-3-pro-image", "prompt": prompt},
+            files=[("image", ("a.png", b"reference", "image/png"))],
+        )
+
+    assert post("draw", token="wrong").status_code == 403
+    accepted = post("draw")
+    assert accepted.json()["content_base64"] == "aW1hZ2U="
+    assert calls[0]["references"] == [b"reference"]
+    denied = post("no plan")
+    assert denied.status_code == 402
+    assert denied.json()["detail"]["code"] == "elevenlabs_plan"

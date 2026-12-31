@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import math
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -20,24 +22,25 @@ from app.domain.production import (
     ShotSpec,
     VisualBible,
 )
+from app.integrations.media_service.cinematic_providers import VIDEO_PROVIDER_ID
+from app.integrations.media_service.elevenlabs_flows import (
+    VIDEO_POLL_SECONDS,
+    ElevenLabsFlows,
+    video_durations,
+    video_request,
+)
 
-PROVIDER_DURATIONS = {
-    "sora_2_pro": (20, 16, 12, 8, 4),
-}
+MASTER_ASSET_ID = "elevenlabs-master"
 
 
 def partition_provider_duration(
     duration_seconds: int,
-    *,
-    provider_id: str = "sora_2_pro",
+    supported: tuple[int, ...],
 ) -> list[int] | None:
     """Return the fewest exact provider clips, preferring longer clips."""
 
     if duration_seconds <= 0:
         return None
-    supported = PROVIDER_DURATIONS.get(provider_id)
-    if supported is None:
-        raise ValueError(f"Unsupported cinematic video provider: {provider_id}")
     best: list[int] | None = None
 
     def visit(remaining: int, values: list[int]) -> None:
@@ -46,7 +49,7 @@ def partition_provider_duration(
             if best is None or len(values) < len(best):
                 best = values
             return
-        if best is not None and len(values) >= len(best):
+        if best is not None and len(values) + 1 >= len(best):
             return
         for candidate in supported:
             if candidate <= remaining:
@@ -56,17 +59,24 @@ def partition_provider_duration(
     return best
 
 
-def provider_duration(
-    target_seconds: float,
-    *,
-    provider_id: str = "sora_2_pro",
-) -> int:
+def provider_duration(target_seconds: float, supported: tuple[int, ...]) -> int:
     """Find the shortest supported generation duration that covers the edit."""
 
-    candidate = max(4, math.ceil(target_seconds))
-    while partition_provider_duration(candidate, provider_id=provider_id) is None:
+    candidate = max(min(supported), math.ceil(target_seconds))
+    while partition_provider_duration(candidate, supported) is None:
         candidate += 1
     return candidate
+
+
+def _trim(shot: ShotSpec, supported: tuple[int, ...]) -> ProviderTrim:
+    generated = provider_duration(shot.duration_seconds, supported)
+    return ProviderTrim(
+        shot_id=shot.entity_id,
+        target_duration_seconds=shot.duration_seconds,
+        generated_duration_seconds=generated,
+        provider_segments=partition_provider_duration(generated, supported) or [],
+        trim_tail_seconds=round(generated - shot.duration_seconds, 3),
+    )
 
 
 class ProviderTrim(BaseModel):
@@ -116,41 +126,16 @@ class CinematicVideoServiceCompiler:
             for item in (reference_assets or [])
             if item.get("entity_id")
         }
-        provider_id = self.settings.cinematic_video_provider
-        trim_plan = [
-            ProviderTrim(
-                shot_id=shot.entity_id,
-                target_duration_seconds=shot.duration_seconds,
-                generated_duration_seconds=provider_duration(
-                    shot.duration_seconds,
-                    provider_id=provider_id,
-                ),
-                provider_segments=partition_provider_duration(
-                    provider_duration(
-                        shot.duration_seconds,
-                        provider_id=provider_id,
-                    ),
-                    provider_id=provider_id,
-                )
-                or [],
-                trim_tail_seconds=round(
-                    provider_duration(
-                        shot.duration_seconds,
-                        provider_id=provider_id,
-                    )
-                    - shot.duration_seconds,
-                    3,
-                ),
-            )
-            for shot in ordered_shots
-        ]
+        provider_id = VIDEO_PROVIDER_ID
+        supported = video_durations(self.settings.elevenlabs_video_model)
+        trim_plan = [_trim(shot, supported) for shot in ordered_shots]
         trim_by_shot = {item.shot_id: item for item in trim_plan}
 
         blockers: list[str] = []
         bindings: list[dict[str, str]] = []
         for character in characters:
             if (
-                self.settings.cinematic_media_mode != "openai"
+                self.settings.cinematic_media_mode != "elevenlabs"
                 and not character.provider_job_id
             ):
                 blockers.append(
@@ -322,18 +307,22 @@ class CinematicVideoServiceClient:
         runtime: Settings = settings,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
+        flows_transport: httpx.BaseTransport | None = None,
     ):
         self.settings = runtime
         self.transport = transport
+        self.flows_transport = flows_transport
+
+    def _flows(self) -> ElevenLabsFlows:
+        return ElevenLabsFlows(
+            self.settings.elevenlabs_api_key or "",
+            base_url=self.settings.elevenlabs_base_url,
+            transport=self.flows_transport,
+        )
 
     def _headers(self, *, idempotency_key: str | None = None) -> dict[str, str]:
         headers = {"Accept": "application/json"}
-        if self.settings.cinematic_media_mode == "openai":
-            api_key = (self.settings.openai_api_key or "").strip()
-            if not api_key:
-                raise RuntimeError("OPENAI_API_KEY is required for video generation.")
-            headers["Authorization"] = f"Bearer {api_key}"
-        elif self.settings.media_service_token:
+        if self.settings.media_service_token:
             headers["Authorization"] = f"Bearer {self.settings.media_service_token}"
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
@@ -347,8 +336,8 @@ class CinematicVideoServiceClient:
     ) -> dict[str, Any]:
         if not package.ready:
             raise ValueError("; ".join(package.blockers))
-        if self.settings.cinematic_media_mode == "openai":
-            return await self._create_openai_job(package)
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            return await self._create_elevenlabs_job(package)
         async with httpx.AsyncClient(
             base_url=self.settings.media_service_base_url,
             timeout=self.settings.media_job_timeout_seconds,
@@ -362,70 +351,59 @@ class CinematicVideoServiceClient:
             response.raise_for_status()
             return response.json()
 
-    async def _create_openai_job(
+    async def _create_elevenlabs_job(
         self,
         package: VideoServicePackage,
     ) -> dict[str, Any]:
+        flows = self._flows()
         scenes = package.request.get("project", {}).get("scene_prompts") or []
         trims = {item.shot_id: item for item in package.trim_plan}
         videos: list[dict[str, Any]] = []
-        async with httpx.AsyncClient(
-            base_url=self.settings.openai_api_base_url,
-            timeout=120,
-            transport=self.transport,
-        ) as client:
-            for scene in scenes:
-                scene_id = str(scene["scene_id"])
-                trim = trims[scene_id]
-                for segment_index, seconds in enumerate(
-                    trim.provider_segments,
-                    start=1,
-                ):
-                    prompt = str(scene.get("video_prompt") or "")
-                    negative = str(scene.get("negative_prompt") or "")
-                    if negative:
-                        prompt = f"{prompt}\n\nAvoid: {negative}"
-                    response = await client.post(
-                        "/videos",
-                        files=[
-                            ("model", (None, self.settings.openai_video_model)),
-                            ("prompt", (None, prompt)),
-                            ("size", (None, "1920x1080")),
-                            ("seconds", (None, str(seconds))),
-                        ],
-                        headers=self._headers(),
+        for scene in scenes:
+            scene_id = str(scene["scene_id"])
+            segments = trims[scene_id].provider_segments
+            for segment_index, seconds in enumerate(segments, start=1):
+                prompt = str(scene.get("video_prompt") or "")
+                if len(segments) > 1:
+                    prompt = (
+                        f"{prompt}\n\nThis clip is part {segment_index} of "
+                        f"{len(segments)} of one continuous shot. Show only this "
+                        "part of the action."
                     )
-                    response.raise_for_status()
-                    payload = response.json()
-                    video_id = str(payload.get("id") or "")
-                    if not video_id:
-                        raise ValueError("OpenAI returned no video ID.")
-                    videos.append(
-                        {
-                            "video_id": video_id,
-                            "scene_id": scene_id,
-                            "sequence_number": int(scene.get("sequence_number") or 0),
-                            "segment_index": segment_index,
-                            "seconds": seconds,
-                            "status": str(payload.get("status") or "queued"),
-                        }
-                    )
-        aggregate_id = f"openai-{uuid4()}"
+                body = video_request(
+                    model=self.settings.elevenlabs_video_model,
+                    prompt=prompt,
+                    duration_seconds=seconds,
+                    negative_prompt=str(scene.get("negative_prompt") or ""),
+                    resolution=self.settings.elevenlabs_video_resolution,
+                )
+                video_id = await asyncio.to_thread(flows.create, "video", body)
+                videos.append(
+                    {
+                        "video_id": video_id,
+                        "scene_id": scene_id,
+                        "sequence_number": int(scene.get("sequence_number") or 0),
+                        "segment_index": segment_index,
+                        "seconds": seconds,
+                        "status": "pending",
+                        "polled_at": time.time(),
+                    }
+                )
         return {
-            "job_id": aggregate_id,
+            "job_id": f"elevenlabs-{uuid4()}",
             "status": "accepted",
             "status_url": None,
-            "openai_videos": videos,
+            "provider_videos": videos,
         }
 
     async def status(
         self,
         job_id: str,
         *,
-        openai_videos: list[dict[str, Any]] | None = None,
+        provider_videos: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        if self.settings.cinematic_media_mode == "openai":
-            return await self._openai_status(job_id, openai_videos or [])
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            return await self._elevenlabs_status(job_id, provider_videos or [])
         async with httpx.AsyncClient(
             base_url=self.settings.media_service_base_url,
             timeout=60,
@@ -438,36 +416,40 @@ class CinematicVideoServiceClient:
             response.raise_for_status()
             return response.json()
 
-    async def _openai_status(
+    async def _elevenlabs_status(
         self,
         job_id: str,
         videos: list[dict[str, Any]],
     ) -> dict[str, Any]:
         if not videos:
-            raise ValueError("The OpenAI video aggregate has no video IDs.")
+            raise ValueError("The video job has no ElevenLabs generation IDs.")
+        flows = self._flows()
         snapshots: list[dict[str, Any]] = []
-        async with httpx.AsyncClient(
-            base_url=self.settings.openai_api_base_url,
-            timeout=60,
-            transport=self.transport,
-        ) as client:
-            for item in videos:
-                response = await client.get(
-                    f"/videos/{item['video_id']}",
-                    headers=self._headers(),
-                )
-                response.raise_for_status()
-                payload = response.json()
-                snapshots.append(
-                    {
-                        **item,
-                        "status": str(payload.get("status") or "unknown"),
-                        "progress": payload.get("progress"),
-                        "error": payload.get("error"),
-                    }
-                )
+        for item in videos:
+            # The project is synced more often than ElevenLabs allows polling.
+            due = time.time() - float(item.get("polled_at") or 0) >= VIDEO_POLL_SECONDS
+            if item["status"] in {"completed", "failed"} or not due:
+                snapshots.append(item)
+                continue
+            payload = await asyncio.to_thread(flows.get, "video", item["video_id"])
+            status = str(payload.get("status") or "unknown")
+            snapshots.append(
+                {
+                    **item,
+                    "status": status,
+                    "polled_at": time.time(),
+                    "error": (
+                        {
+                            "code": payload.get("failure_reason"),
+                            "message": payload.get("error_message"),
+                        }
+                        if status == "failed"
+                        else None
+                    ),
+                }
+            )
         failed = next(
-            (item for item in snapshots if item["status"] in {"failed", "cancelled"}),
+            (item for item in snapshots if item["status"] == "failed"),
             None,
         )
         if failed:
@@ -475,8 +457,8 @@ class CinematicVideoServiceClient:
                 "job_id": job_id,
                 "status": "failed",
                 "error": failed.get("error")
-                or {"message": f"OpenAI video {failed['video_id']} failed."},
-                "openai_videos": snapshots,
+                or {"message": f"ElevenLabs video {failed['video_id']} failed."},
+                "provider_videos": snapshots,
             }
         complete = all(item["status"] == "completed" for item in snapshots)
         scenes: list[dict[str, Any]] = []
@@ -506,16 +488,20 @@ class CinematicVideoServiceClient:
             "state_version": 1,
             "scenes": scenes,
             "assets": {
-                "openai-master": {
-                    "asset_id": "openai-master",
+                asset_id: {
+                    "asset_id": asset_id,
                     "current_version": 1,
                     "versions": [{"version": 1}],
                 }
+                for asset_id in (
+                    MASTER_ASSET_ID,
+                    *(item["video_id"] for item in snapshots),
+                )
             },
-            "final_video_asset_id": "openai-master" if complete else None,
-            "model_versions": {"video": self.settings.openai_video_model},
+            "final_video_asset_id": MASTER_ASSET_ID if complete else None,
+            "model_versions": {"video": self.settings.elevenlabs_video_model},
             "costs": {},
-            "openai_videos": snapshots,
+            "provider_videos": snapshots,
         }
 
     async def approve_scene(
@@ -657,12 +643,12 @@ class CinematicVideoServiceClient:
         job_id: str,
         asset_id: str,
         version: int | None = None,
-        openai_videos: list[dict[str, Any]] | None = None,
+        provider_videos: list[dict[str, Any]] | None = None,
     ) -> tuple[bytes, str]:
-        if self.settings.cinematic_media_mode == "openai":
-            return await self._openai_asset(
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            return await self._elevenlabs_asset(
                 asset_id=asset_id,
-                videos=openai_videos or [],
+                videos=provider_videos or [],
             )
         params = {"version": version} if version else None
         async with httpx.AsyncClient(
@@ -681,7 +667,7 @@ class CinematicVideoServiceClient:
                 response.headers.get("content-type", "application/octet-stream"),
             )
 
-    async def _openai_asset(
+    async def _elevenlabs_asset(
         self,
         *,
         asset_id: str,
@@ -695,24 +681,20 @@ class CinematicVideoServiceClient:
                     int(item.get("segment_index") or 0),
                 ),
             )
-            if asset_id == "openai-master"
+            if asset_id == MASTER_ASSET_ID
             else [item for item in videos if item.get("video_id") == asset_id]
         )
         if not selected:
-            raise ValueError("OpenAI video asset was not found.")
+            raise ValueError("ElevenLabs video asset was not found.")
+        flows = self._flows()
         clips: list[bytes] = []
-        async with httpx.AsyncClient(
-            base_url=self.settings.openai_api_base_url,
-            timeout=self.settings.media_job_timeout_seconds,
-            transport=self.transport,
-        ) as client:
-            for item in selected:
-                response = await client.get(
-                    f"/videos/{item['video_id']}/content",
-                    headers={**self._headers(), "Accept": "video/mp4"},
-                )
-                response.raise_for_status()
-                clips.append(response.content)
+        for item in selected:
+            # Signed URLs expire, so fetch a fresh one for each download.
+            state = await asyncio.to_thread(flows.get, "video", item["video_id"])
+            if state.get("status") != "completed":
+                raise ValueError(f"Video {item['video_id']} is not ready.")
+            content, _ = await asyncio.to_thread(flows.download, state)
+            clips.append(content)
         if len(clips) == 1:
             return clips[0], "video/mp4"
         content = await self._concatenate_mp4(clips)
@@ -720,8 +702,6 @@ class CinematicVideoServiceClient:
 
     @staticmethod
     async def _concatenate_mp4(clips: list[bytes]) -> bytes:
-        import asyncio
-
         return await asyncio.to_thread(
             CinematicVideoServiceClient._concatenate_mp4_sync,
             clips,
@@ -731,8 +711,8 @@ class CinematicVideoServiceClient:
     def _concatenate_mp4_sync(clips: list[bytes]) -> bytes:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
-            raise RuntimeError("ffmpeg is required to assemble OpenAI video clips.")
-        with tempfile.TemporaryDirectory(prefix="orpheus-openai-video-") as temp:
+            raise RuntimeError("ffmpeg is required to assemble video clips.")
+        with tempfile.TemporaryDirectory(prefix="orpheus-video-") as temp:
             root = Path(temp)
             paths: list[Path] = []
             for index, content in enumerate(clips):
@@ -768,7 +748,7 @@ class CinematicVideoServiceClient:
             )
             if completed.returncode != 0:
                 raise RuntimeError(
-                    f"OpenAI clip assembly failed: {completed.stderr[-500:]}"
+                    f"Video clip assembly failed: {completed.stderr[-500:]}"
                 )
             return output.read_bytes()
 

@@ -881,7 +881,7 @@ class DirectorService:
         result: dict = {
             "action": override.action,
             "notes": override.notes,
-            "model": settings.openai_reasoning_model,
+            "model": settings.reasoning_model,
         }
 
         if override.action in {"approve_scene", "reject_scene", "lock_scene"}:

@@ -5,12 +5,16 @@ import io
 import json
 import os
 import shutil
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote
+
+T = TypeVar("T")
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -25,12 +29,22 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _when_unlocked(operation: Callable[[], T]) -> T:
+    """Retry briefly: Windows denies access while another thread has the file open."""
+    for _ in range(100 if os.name == "nt" else 0):
+        try:
+            return operation()
+        except PermissionError:
+            time.sleep(0.01)
+    return operation()
+
+
 def atomic_write_bytes(path: Path, value: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         temporary.write_bytes(value)
-        os.replace(temporary, path)
+        _when_unlocked(lambda: os.replace(temporary, path))
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -43,7 +57,7 @@ def atomic_write_json(path: Path, value: dict[str, Any]) -> None:
 
 
 def read_json(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(_when_unlocked(path.read_bytes).decode("utf-8"))
     if not isinstance(data, dict):
         raise TypeError(f"Expected JSON object in {path}")
     return data

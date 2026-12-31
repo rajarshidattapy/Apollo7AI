@@ -43,16 +43,16 @@ resources:
             name: ${var.character_app_name}
             permission: CAN_USE
         - name: openai-api-key
-          description: Existing OpenAI credential shared by secret reference.
-          secret:
-            scope: ${var.openai_secret_scope_name}
-            key: openai_api_key
-            permission: READ
-        - name: gemini-api-key
-          description: Gemini/Veo credential.
+          description: API key for the OpenAI-compatible LLM.
           secret:
             scope: ${resources.secret_scopes.video_secrets.name}
-            key: gemini_api_key
+            key: openai_api_key
+            permission: READ
+        - name: elevenlabs-api-key
+          description: Existing ElevenLabs credential shared by secret reference.
+          secret:
+            scope: ${var.elevenlabs_secret_scope_name}
+            key: elevenlabs_api_key
             permission: READ
         - name: worker-proxy-token
           description: Shared token restricting private provider proxy calls.

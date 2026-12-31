@@ -1,6 +1,6 @@
 """Script -> narrated audio + captions. Implements prd.md.
 
-Stages: extract (OpenAI) -> cast voices -> emotion settings -> per-line TTS ->
+Stages: extract (LLM) -> cast voices -> emotion settings -> per-line TTS ->
 continuous music bed -> ducked mix -> SRT + scene cue sheet.
 
 Everything is raw PCM (s16le), so mixing needs only the stdlib (wave/audioop).
@@ -23,6 +23,9 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 
+from llm import DEFAULT_BASE_URL, LLMClient
+from orpheus_audio import sarvam
+
 BASE = Path(__file__).parent
 load_dotenv(BASE / ".env")
 
@@ -43,7 +46,14 @@ _dir(OUT)
 _dir(CACHE)
 _dir(PROJECTS)
 
-EL_KEY = os.getenv("ELEVEN_LABS_API_KEY", "")
+EL_KEY = os.getenv("ELEVENLABS_API_KEY") or os.getenv("ELEVEN_LABS_API_KEY", "")
+# Fallback voice for when ElevenLabs has no key or fails.
+SARVAM_KEY = os.getenv("SARVAM_API_KEY", "")
+SARVAM_MODEL = os.getenv("SARVAM_TTS_MODEL") or "bulbul:v3"
+SARVAM_SPEAKER = os.getenv("SARVAM_SPEAKER") or "shubh"
+SARVAM_LANGUAGE = os.getenv("SARVAM_LANGUAGE_CODE") or "en-IN"
+# Any OpenAI-compatible LLM: base URL + that provider's key + model name.
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL") or DEFAULT_BASE_URL
 OPENAI_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 EL_MODEL = os.getenv("ELEVEN_MODEL", "eleven_multilingual_v2")
@@ -427,31 +437,25 @@ def plan_sound(scene: dict) -> dict:
         else:
             group["dialogue"].append({**entry, "speaker": t.get("speaker", "")})
     lines = [scenes[k] for k in sorted(scenes)]
-    r = httpx.post(
-        "https://api.openai.com/v1/chat/completions",
-        headers={"Authorization": f"Bearer {OPENAI_KEY}"},
-        json={
-            "model": OPENAI_MODEL,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": "sound_design", "strict": True, "schema": DESIGN_SCHEMA},
-            },
-            "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": DESIGN_SYSTEM},
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {"title": scene.get("title"), "mood": scene.get("scene_mood"), "scenes": lines},
-                        ensure_ascii=False,
-                    ),
-                },
-            ],
-        },
-        timeout=180,
+    return _llm_json(
+        DESIGN_SYSTEM,
+        json.dumps(
+            {"title": scene.get("title"), "mood": scene.get("scene_mood"), "scenes": lines},
+            ensure_ascii=False,
+        ),
+        DESIGN_SCHEMA,
+        "sound_design",
     )
-    r.raise_for_status()
-    return json.loads(r.json()["choices"][0]["message"]["content"])
+
+
+def _llm_json(system: str, user: str, schema: dict, name: str) -> dict:
+    return LLMClient(OPENAI_KEY, base_url=OPENAI_BASE_URL).complete_json(
+        model=OPENAI_MODEL,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        schema=schema,
+        schema_name=name,
+        temperature=0.2,
+    ).value
 
 
 def apply_order(turns: list[dict], order: list[str]) -> list[dict]:
@@ -494,25 +498,7 @@ def extract(script: str) -> dict:
 
 
 def _extract_llm(script: str) -> dict:
-    r = httpx.post(
-        "https://api.openai.com/v1/chat/completions",
-        headers={"Authorization": f"Bearer {OPENAI_KEY}"},
-        json={
-            "model": OPENAI_MODEL,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": "scene", "strict": True, "schema": SCENE_SCHEMA},
-            },
-            "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": EXTRACT_SYSTEM},
-                {"role": "user", "content": script},
-            ],
-        },
-        timeout=120,
-    )
-    r.raise_for_status()
-    scene = json.loads(r.json()["choices"][0]["message"]["content"])
+    scene = _llm_json(EXTRACT_SYSTEM, script, SCENE_SCHEMA, "scene")
     if not scene.get("turns"):
         raise ValueError("no turns in LLM output")
     return scene
@@ -788,11 +774,43 @@ def prosody(turn: dict) -> tuple[str, dict]:
 
 def _el_headers() -> dict:
     if not EL_KEY:
-        raise RuntimeError("ELEVEN_LABS_API_KEY missing in audio/.env")
+        raise RuntimeError("ELEVENLABS_API_KEY missing in audio/.env")
     return {"xi-api-key": EL_KEY}
 
 
 def tts(text: str, voice_id: str, settings: dict) -> bytes:
+    """One line -> raw PCM: ElevenLabs, then Sarvam when ElevenLabs is unavailable."""
+    if EL_KEY or not SARVAM_KEY:
+        try:
+            return _elevenlabs_tts(text, voice_id, settings)
+        except Exception as exc:
+            if not SARVAM_KEY:
+                raise
+            print(f"[stage4] ElevenLabs failed ({exc}); using Sarvam")
+    return _sarvam_tts(text, settings)
+
+
+def _sarvam_tts(text: str, settings: dict) -> bytes:
+    text = re.sub(r"^\[[^\]]*\]\s*", "", text)  # an eleven_v3 emotion tag would be read aloud
+    pace = settings.get("speed", 1.0)
+    key = hashlib.sha256(
+        json.dumps(["sarvam", SARVAM_MODEL, SARVAM_SPEAKER, SARVAM_LANGUAGE, text, pace]).encode()
+    ).hexdigest()[:16]
+    path = _dir(CACHE) / f"tts_{key}.pcm"
+    if path.exists():
+        return path.read_bytes()
+    pcm = sarvam.synthesize_pcm(
+        text, api_key=SARVAM_KEY, speaker=SARVAM_SPEAKER, model=SARVAM_MODEL,
+        language_code=SARVAM_LANGUAGE, pace=pace,
+    )
+    try:
+        path.write_bytes(pcm)
+    except OSError as exc:
+        print(f"[stage4] could not cache line ({exc}); continuing")
+    return pcm
+
+
+def _elevenlabs_tts(text: str, voice_id: str, settings: dict) -> bytes:
     """One line -> raw PCM, cached per (model, voice, text, settings).
 
     The cache key IS the re-render scoping from prd.md §3.3: recording a new voice for

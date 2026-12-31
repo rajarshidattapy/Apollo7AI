@@ -94,7 +94,7 @@ async def generate_screenplay(
     """
     Generate a tagged production screenplay from the uploaded script.
 
-    Uses OpenAI (when OPENAI_API_KEY is set) with the latest analysis and parameters.
+    Uses the configured LLM (when OPENAI_API_KEY is set) with the latest analysis and parameters.
     """
     row, warnings = await screenplay_service.generate(session, project)
     return ScreenplayGenerateResponse(

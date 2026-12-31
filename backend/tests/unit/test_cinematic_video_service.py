@@ -20,6 +20,7 @@ from app.integrations.media_service.cinematic_video_service import (
     partition_provider_duration,
     provider_duration,
 )
+from app.integrations.media_service.elevenlabs_flows import video_durations
 from app.services.cinematic_service import CinematicProductionService
 
 STORY = (
@@ -81,8 +82,7 @@ def package(*, character_ready: bool):
     return CinematicVideoServiceCompiler(
         Settings(
             database_url="postgresql+asyncpg://unused",
-            cinematic_media_mode="openai",
-            openai_api_key="test-key",
+            elevenlabs_api_key="test-key",
         )
     ).compile(
         project_id=uuid4(),
@@ -100,35 +100,42 @@ def package(*, character_ready: bool):
     )
 
 
+VEO = video_durations("veo-3.1-fast-generate-001")
+SEEDANCE = video_durations("bytedance-seedance-v2")
+
+
 @pytest.mark.parametrize(
-    ("target", "generated", "segments"),
+    ("target", "supported", "generated", "segments"),
     [
-        (4, 4, [4]),
-        (6, 8, [8]),
-        (8, 8, [8]),
-        (9, 12, [12]),
-        (12, 12, [12]),
+        (3, VEO, 4, [4]),
+        (4.5, VEO, 6, [6]),
+        (8, VEO, 8, [8]),
+        (9, VEO, 10, [6, 4]),
+        (12, VEO, 12, [8, 4]),
+        (9, SEEDANCE, 9, [9]),
+        (16, SEEDANCE, 16, [12, 4]),
     ],
 )
-def test_provider_duration_compiles_to_exact_sora_segments(
+def test_provider_duration_compiles_to_exact_segments(
     target: float,
+    supported: tuple[int, ...],
     generated: int,
     segments: list[int],
 ) -> None:
-    assert provider_duration(target) == generated
-    assert partition_provider_duration(generated) == segments
+    assert provider_duration(target, supported) == generated
+    assert partition_provider_duration(generated, supported) == segments
 
 
-def test_openai_compiler_needs_no_character_microservice_job() -> None:
+def test_direct_compiler_needs_no_character_microservice_job() -> None:
     value = package(character_ready=False)
 
     assert value.ready is True
     assert value.blockers == []
     assert value.target_duration_seconds == 45
-    assert value.generation_duration_seconds == 60
-    assert all(item.generated_duration_seconds == 12 for item in value.trim_plan)
-    assert all(item.trim_tail_seconds == 3 for item in value.trim_plan)
-    assert value.request["project"]["total_frames"] == 60 * 24
+    assert value.generation_duration_seconds == 50
+    assert all(item.generated_duration_seconds == 10 for item in value.trim_plan)
+    assert all(item.trim_tail_seconds == 1 for item in value.trim_plan)
+    assert value.request["project"]["total_frames"] == 50 * 24
     assert len(value.request["project"]["location_bible"]) == 1
     assert len(value.request["project"]["prop_bible"]) == 1
     assert value.request["project"]["scene_prompts"][0]["reference_asset_ids"] == [
@@ -146,7 +153,7 @@ async def test_video_service_client_submits_compiled_contract_with_auth() -> Non
         assert request.headers["Authorization"] == "Bearer service-token"
         assert request.headers["Idempotency-Key"] == "project:storyboard:1"
         body = json.loads(request.content)
-        assert body["project"]["total_duration_seconds"] == 60
+        assert body["project"]["total_duration_seconds"] == 50
         assert len(body["character_bindings"]) == 1
         return httpx.Response(
             202,
@@ -174,41 +181,42 @@ async def test_video_service_client_submits_compiled_contract_with_auth() -> Non
 
 
 @pytest.mark.asyncio
-async def test_openai_video_client_submits_polls_and_downloads_sora() -> None:
-    clip = b"openai-mp4"
+async def test_elevenlabs_video_client_submits_polls_and_downloads() -> None:
+    clip = b"elevenlabs-mp4"
+    polls = 0
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["Authorization"] == "Bearer test-openai-key"
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal polls
+        if request.url.host == "signed.example":
+            return httpx.Response(200, content=clip)
         if request.method == "POST":
-            assert request.url.path == "/v1/videos"
-            assert b'name="model"' in request.content
-            assert b"sora-2-pro" in request.content
-            return httpx.Response(
-                200,
-                json={"id": "video_123", "status": "queued"},
-            )
-        if request.url.path.endswith("/content"):
-            return httpx.Response(
-                200,
-                content=clip,
-                headers={"content-type": "video/mp4"},
-            )
+            assert request.url.path == "/v1/flows/video"
+            body = json.loads(request.content)
+            assert body["model_id"] == "veo-3.1-fast-generate-001"
+            assert body["duration_secs"] == 4
+            assert body["negative_prompt"] == "text"
+            return httpx.Response(200, json={"id": "video_123", "status": "pending"})
+        polls += 1
         return httpx.Response(
             200,
-            json={"id": "video_123", "status": "completed", "progress": 100},
+            json={
+                "id": "video_123",
+                "status": "completed",
+                "content_url": "https://signed.example/video_123",
+                "content_mime_type": "video/mp4",
+            },
         )
 
-    runtime = Settings(
-        database_url="postgresql+asyncpg://unused",
-        cinematic_media_mode="openai",
-        openai_api_key="test-openai-key",
-    )
     client = CinematicVideoServiceClient(
-        runtime,
-        transport=httpx.MockTransport(handler),
+        Settings(
+            _env_file=None,
+            database_url="postgresql+asyncpg://unused",
+            elevenlabs_api_key="eleven-key",
+        ),
+        flows_transport=httpx.MockTransport(handler),
     )
     value = VideoServicePackage(
-        provider_id="sora_2_pro",
+        provider_id="elevenlabs_video",
         ready=True,
         request={
             "project": {
@@ -236,14 +244,17 @@ async def test_openai_video_client_submits_polls_and_downloads_sora() -> None:
     )
 
     accepted = await client.create_job(value, idempotency_key="ignored")
-    state = await client.status(
-        accepted["job_id"],
-        openai_videos=accepted["openai_videos"],
-    )
+    videos = accepted["provider_videos"]
+    early = await client.status(accepted["job_id"], provider_videos=videos)
+    assert early["status"] == "generating_videos"
+    assert polls == 0  # ElevenLabs allows one poll every 10 seconds.
+
+    videos[0]["polled_at"] = 0
+    state = await client.status(accepted["job_id"], provider_videos=videos)
     content, mime = await client.asset(
         job_id=accepted["job_id"],
-        asset_id="openai-master",
-        openai_videos=state["openai_videos"],
+        asset_id=state["final_video_asset_id"],
+        provider_videos=state["provider_videos"],
     )
 
     assert state["status"] == "completed"

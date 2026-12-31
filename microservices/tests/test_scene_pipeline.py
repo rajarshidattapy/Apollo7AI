@@ -175,15 +175,15 @@ def sample_request() -> dict:
     }
 
 
-def test_auto_routes_last_frame_to_veo_and_keeps_audio_for_post() -> None:
+def test_start_and_end_frames_are_sent_and_keeps_audio_for_post() -> None:
     result = compile_scene(CompileSceneRequest.model_validate(sample_request()))
     shot = result.shots[0]
 
-    assert shot.provider == "veo"
+    assert shot.provider == "elevenlabs"
     assert shot.provider_duration_seconds == 6
-    assert shot.provider_request["image"]["asset_id"].endswith("-start")
-    assert shot.provider_request["config"]["last_frame"]["asset_id"].endswith("-end")
-    assert "reference_images" not in shot.provider_request["config"]
+    assert shot.provider_request["start_frame"]["asset_id"].endswith("-start")
+    assert shot.provider_request["end_frame"]["asset_id"].endswith("-end")
+    assert "references" not in shot.provider_request
     assert shot.postprocess[-1]["operation"] == "audio_mux"
     assert shot.postprocess[-1]["strategy"] == "replace"
     assert 'says exactly: "I thought I\'d forgotten you."' in shot.video_prompt
@@ -191,10 +191,10 @@ def test_auto_routes_last_frame_to_veo_and_keeps_audio_for_post() -> None:
     assert any("does not currently consume" in warning for warning in shot.warnings)
 
 
-def test_omni_rejects_last_frame_instead_of_silently_ignoring_it() -> None:
+def test_shot_longer_than_the_model_supports_is_rejected() -> None:
     payload = sample_request()
-    payload["provider"] = "gemini_omni"
-    with pytest.raises(ValueError, match="does not currently support last-frame"):
+    payload["scene"]["shots"][0]["duration_seconds"] = 9
+    with pytest.raises(ValueError, match="cannot exceed 8 seconds"):
         compile_scene(CompileSceneRequest.model_validate(payload))
 
 
@@ -204,15 +204,15 @@ def test_veo_reference_mode_uses_at_most_three_assets_and_eight_seconds() -> Non
     shot["start_frame"] = None
     shot["end_frame"] = None
     shot["audio"] = None
-    payload["provider"] = "veo"
+    payload["provider"] = "elevenlabs"
 
     result = compile_scene(CompileSceneRequest.model_validate(payload))
     compiled = result.shots[0]
     assert compiled.provider_duration_seconds == 8
-    references = compiled.provider_request["config"]["reference_images"]
+    references = compiled.provider_request["references"]
     assert len(references) == 1
-    assert references[0]["image"]["asset_id"] == "maya-front"
-    assert "image" not in compiled.provider_request
+    assert references[0]["asset_id"] == "maya-front"
+    assert "start_frame" not in compiled.provider_request
 
 
 def test_continuity_mismatch_is_reported() -> None:

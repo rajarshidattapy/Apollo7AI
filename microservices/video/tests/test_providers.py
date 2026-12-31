@@ -1,42 +1,35 @@
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
+import httpx
+import pytest
+from PIL import Image
+
+from orpheus_video.elevenlabs_flows import ElevenLabsFlows
+from orpheus_video.llm import LLMClient, strict_schema
 from orpheus_video.providers import (
-    GeminiVeoProvider,
-    OpenAIProvider,
+    ElevenLabsProvider,
+    ElevenLabsVideoProvider,
+    LLMPlanner,
     ProviderServiceError,
-    _strict_object_schema,
 )
 
-
-class FakeResponses:
-    def __init__(self) -> None:
-        self.request: dict[str, Any] | None = None
-
-    def create(self, **kwargs):
-        self.request = kwargs
-        report = {
-            "passed": True,
-            "identity_score": 0.9,
-            "anchor_score": 0.9,
-            "continuity_score": 0.9,
-            "action_score": 0.9,
-            "camera_score": 0.9,
-            "dialogue_score": None,
-            "overall_score": 0.9,
-            "issues": [],
-            "retry_prompt": None,
-        }
-        return type("Response", (), {"output_text": json.dumps(report)})()
-
-
-class FakeClient:
-    def __init__(self) -> None:
-        self.responses = FakeResponses()
+REPORT = {
+    "passed": True,
+    "identity_score": 0.9,
+    "anchor_score": 0.9,
+    "continuity_score": 0.9,
+    "action_score": 0.9,
+    "camera_score": 0.9,
+    "dialogue_score": None,
+    "overall_score": 0.9,
+    "issues": [],
+    "retry_prompt": None,
+}
 
 
 def assert_strict_objects(value: Any) -> None:
@@ -64,155 +57,163 @@ def test_strict_schema_requires_every_object_field() -> None:
             },
         },
     }
-    assert_strict_objects(_strict_object_schema(schema))
+    assert_strict_objects(strict_schema(schema))
+
+
+def planner(handler) -> LLMPlanner:
+    return LLMPlanner(
+        llm=LLMClient(
+            "any-key",
+            base_url="https://llm.example/v1",
+            transport=httpx.MockTransport(handler),
+            sleeper=lambda _: None,
+        ),
+        planner_model="critic-model",
+    )
 
 
 def test_critic_schema_excludes_workflow_audit_fields_and_keeps_input() -> None:
-    client = FakeClient()
-    provider = OpenAIProvider(
-        api_key="unused",
-        planner_model="critic-model",
-        image_model="image-model",
-        transcription_model="transcription-model",
-        client=client,
-    )
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url == "https://llm.example/v1/chat/completions"
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": json.dumps(REPORT)}}]}
+        )
+
     bundle = {
         "scene": {"scene_id": "scene_1"},
         "anchor_data_urls": ["data:image/png;base64,AA=="],
         "frame_data_urls": ["data:image/jpeg;base64,AA=="],
     }
-    result = provider.critique(bundle)
+    result = planner(handler).critique(bundle)
     assert result.value["passed"] is True
     assert "anchor_data_urls" in bundle
     assert "frame_data_urls" in bundle
-    assert client.responses.request is not None
-    schema = client.responses.request["text"]["format"]["schema"]
+    content = requests[0]["messages"][0]["content"]
+    assert [item["type"] for item in content] == ["text", "image_url", "image_url"]
+    schema = requests[0]["response_format"]["json_schema"]["schema"]
     assert "attempt" not in schema["properties"]
     assert "model" not in schema["properties"]
     assert "created_at" not in schema["properties"]
     assert_strict_objects(schema)
 
 
-def test_gemini_developer_api_request_omits_unsupported_seed() -> None:
-    class GeneratedVideo:
-        def save(self, filename: str) -> None:
-            Path(filename).write_bytes(b"video")
+def test_critic_rejects_a_report_that_does_not_match_the_schema() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"passed": true}'}}]}
+        )
 
-    class Models:
-        request: dict[str, Any] | None = None
+    with pytest.raises(ProviderServiceError) as error:
+        planner(handler).critique({})
+    assert error.value.code == "llm_request_failed"
+    assert error.value.retryable is False
 
-        def generate_videos(self, **kwargs):
-            self.request = kwargs
-            return SimpleNamespace(
-                done=True,
-                name="operation-1",
-                result=SimpleNamespace(
-                    generated_videos=[
-                        SimpleNamespace(video=GeneratedVideo())
-                    ]
-                ),
+
+class FakeElevenLabs:
+    def __init__(self, *, content: bytes = b"video", create_status: int = 200):
+        self.content = content
+        self.create_status = create_status
+        self.body: dict[str, Any] = {}
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "signed.example":
+            return httpx.Response(200, content=self.content)
+        if request.url.path == "/v1/speech-to-text":
+            assert b"scribe_v2" in request.read()
+            return httpx.Response(200, json={"text": "We made it."})
+        if request.method == "POST":
+            self.body = json.loads(request.content)
+            return httpx.Response(
+                self.create_status,
+                json={"id": "gen-1", "detail": {"message": "provider detail"}},
             )
-
-    models = Models()
-    client = SimpleNamespace(
-        models=models,
-        files=SimpleNamespace(download=lambda **_: None),
-    )
-    provider = GeminiVeoProvider(
-        api_key="unused",
-        model="veo-model",
-        client=client,
-        poll_seconds=0,
-    )
-
-    result = provider.generate(
-        prompt="prompt",
-        negative_prompt="negative",
-        start_image=b"start",
-        end_image=b"end",
-        character_images=[],
-        duration_seconds=6,
-        seed=1234,
-    )
-
-    assert models.request is not None
-    assert models.request["config"].seed is None
-    assert result.metadata == {
-        "duration_seconds": 6,
-        "requested_resolution": "720p",
-        "requested_seed": 1234,
-        "seed_applied": False,
-    }
-
-
-def test_gemini_access_denial_is_a_stable_provider_error() -> None:
-    class AccessDenied(Exception):
-        status_code = 403
-
-    class Models:
-        @staticmethod
-        def generate_videos(**kwargs):
-            raise AccessDenied("provider detail")
-
-    provider = GeminiVeoProvider(
-        api_key="unused",
-        model="veo-model",
-        client=SimpleNamespace(models=Models()),
-        poll_seconds=0,
-    )
-
-    try:
-        provider.generate(
-            prompt="prompt",
-            negative_prompt="negative",
-            start_image=b"start",
-            end_image=None,
-            character_images=[],
-            duration_seconds=6,
-            seed=1234,
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "content_url": "https://signed.example/gen-1",
+                "content_mime_type": "video/mp4",
+            },
         )
-    except ProviderServiceError as error:
-        assert error.code == "gemini_access_denied"
-        assert error.status_code == 403
-        assert error.retryable is False
-    else:
-        raise AssertionError("Expected ProviderServiceError")
+
+    def flows(self) -> ElevenLabsFlows:
+        return ElevenLabsFlows(
+            "key", transport=httpx.MockTransport(self), sleeper=lambda _: None
+        )
 
 
-def test_gemini_poll_access_denial_is_a_stable_provider_error() -> None:
-    class AccessDenied(Exception):
-        code = 403
-
-    class Models:
-        @staticmethod
-        def generate_videos(**kwargs):
-            return SimpleNamespace(done=False)
-
-    class Operations:
-        @staticmethod
-        def get(operation):
-            raise AccessDenied("provider detail")
-
-    provider = GeminiVeoProvider(
-        api_key="unused",
-        model="veo-model",
-        client=SimpleNamespace(models=Models(), operations=Operations()),
-        poll_seconds=0,
+def generate(api: FakeElevenLabs, **overrides: Any):
+    return ElevenLabsVideoProvider(
+        api_key="key", model="veo-3.1-fast-generate-001", flows=api.flows()
+    ).generate(
+        **{
+            "prompt": "prompt",
+            "negative_prompt": "negative",
+            "start_image": b"start",
+            "end_image": b"end",
+            "character_images": [b"grid"],
+            "duration_seconds": 6,
+            "seed": 1234,
+            **overrides,
+        }
     )
 
-    try:
-        provider.generate(
-            prompt="prompt",
-            negative_prompt="negative",
-            start_image=b"start",
-            end_image=None,
-            character_images=[],
-            duration_seconds=6,
-            seed=1234,
-        )
-    except ProviderServiceError as error:
-        assert error.code == "gemini_access_denied"
-        assert error.status_code == 403
-        assert error.retryable is False
-    else:
-        raise AssertionError("Expected ProviderServiceError")
+
+def test_video_is_anchored_on_the_approved_frames() -> None:
+    api = FakeElevenLabs()
+    result = generate(api)
+
+    assert result.value == b"video"
+    assert result.request_id == "gen-1"
+    assert {"start_frame", "end_frame", "seed"} <= set(api.body)
+    assert "images" not in api.body
+    assert result.metadata["ignored_character_reference_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "mapped", "retryable"),
+    [
+        (401, "elevenlabs_access_denied", 403, False),
+        (402, "elevenlabs_request_failed", 402, False),
+        (429, "elevenlabs_temporarily_unavailable", 503, True),
+    ],
+)
+def test_video_failures_are_stable_provider_errors(
+    status: int, code: str, mapped: int, retryable: bool
+) -> None:
+    with pytest.raises(ProviderServiceError, match="provider detail") as error:
+        generate(FakeElevenLabs(create_status=status))
+    assert error.value.code == code
+    assert error.value.status_code == mapped
+    assert error.value.retryable is retryable
+
+
+def test_unsupported_duration_is_not_sent() -> None:
+    api = FakeElevenLabs()
+    with pytest.raises(ProviderServiceError, match="12-second"):
+        generate(api, duration_seconds=12)
+    assert api.body == {}
+
+
+def test_images_are_returned_as_png_and_audio_is_transcribed(tmp_path: Path) -> None:
+    jpeg = io.BytesIO()
+    Image.new("RGB", (16, 9), "red").save(jpeg, format="JPEG")
+    api = FakeElevenLabs(content=jpeg.getvalue())
+    provider = ElevenLabsProvider(
+        api_key="key",
+        image_model="gemini-3-pro-image",
+        transcription_model="scribe_v2",
+        flows=api.flows(),
+        transport=httpx.MockTransport(api),
+    )
+
+    image = provider.generate(prompt="A lighthouse", references=[b"grid"])
+    assert image.value.startswith(b"\x89PNG")
+    assert len(api.body["images"]) == 1
+
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"RIFF")
+    assert provider.transcribe(str(audio)) == "We made it."

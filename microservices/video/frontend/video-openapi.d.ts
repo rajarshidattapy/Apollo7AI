@@ -615,7 +615,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "openai" | "gemini" | "databricks";
+            provider: "openai" | "elevenlabs" | "gemini" | "databricks";
             /** Operation */
             operation: string;
             /** Model */

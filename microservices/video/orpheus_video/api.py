@@ -7,7 +7,9 @@ import logging
 import os
 import tempfile
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import (
@@ -32,6 +34,7 @@ from .adapters import (
 )
 from .config import Settings
 from .jobs import DatabricksJobRunner, RecordingJobRunner
+from .llm import LLMClient
 from .media import MediaValidationError, sanitize_reference_image, validate_audio
 from .models import (
     ApproveSceneRequest,
@@ -44,9 +47,9 @@ from .models import (
     RetryVideoRequest,
 )
 from .providers import (
-    GeminiVeoProvider,
-    OpenAIProvider,
-    OpenAISoraProvider,
+    ElevenLabsProvider,
+    ElevenLabsVideoProvider,
+    LLMPlanner,
     ProviderServiceError,
 )
 from .storage import DatabricksWorkflowStore, WorkflowStore
@@ -144,7 +147,7 @@ def create_app(
             prompt_version=runtime.prompt_version,
             model_versions={
                 "planner": runtime.openai_model,
-                "image": runtime.openai_image_model,
+                "image": runtime.image_model,
                 "transcription": runtime.transcription_model,
                 "video": runtime.video_model,
             },
@@ -213,8 +216,7 @@ def create_app(
     )
     application.state.workflow = workflow
     application.state.settings = runtime
-    application.state.provider = None
-    application.state.video_provider = None
+    application.state.providers = {}
 
     def require_worker(worker_token: str | None) -> None:
         expected = os.getenv("WORKER_PROXY_TOKEN", "").strip()
@@ -229,66 +231,53 @@ def create_app(
                 status_code=403,
             )
 
-    def openai_provider() -> OpenAIProvider:
-        if application.state.provider is None:
-            key = os.getenv("OPENAI_API_KEY", "").strip()
+    def provider(name: str, variable: str, build: Callable[[str], Any]) -> Any:
+        """Create a provider on first use, so the API can start without keys."""
+        cached = application.state.providers.get(name)
+        if cached is None:
+            key = os.getenv(variable, "").strip()
             if not key:
                 raise WorkflowError(
-                    "openai_secret_unavailable",
-                    "OpenAI secret is unavailable.",
+                    f"{name}_secret_unavailable",
+                    f"{variable} is not configured.",
                     status_code=503,
                     retryable=True,
                 )
-            application.state.provider = OpenAIProvider(
-                api_key=key,
-                planner_model=runtime.openai_model,
-                image_model=runtime.openai_image_model,
-                transcription_model=runtime.transcription_model,
-            )
-        return application.state.provider
+            cached = application.state.providers[name] = build(key)
+        return cached
 
-    def video_provider() -> GeminiVeoProvider | OpenAISoraProvider:
-        if application.state.video_provider is None:
-            if runtime.video_generation_provider == "sora":
-                key = os.getenv("OPENAI_API_KEY", "").strip()
-                if not key:
-                    raise WorkflowError(
-                        "openai_secret_unavailable",
-                        "OpenAI secret is unavailable.",
-                        status_code=503,
-                        retryable=True,
-                    )
-                application.state.video_provider = OpenAISoraProvider(
-                    api_key=key,
-                    model=runtime.openai_video_model,
-                    size=runtime.openai_video_size,
-                    poll_seconds=runtime.video_poll_seconds,
-                    timeout_seconds=runtime.video_timeout_seconds,
-                    use_input_reference=(
-                        runtime.openai_video_use_input_reference
-                    ),
-                )
-            elif runtime.video_generation_provider == "gemini":
-                key = os.getenv("GEMINI_API_KEY", "").strip()
-                if not key:
-                    raise WorkflowError(
-                        "gemini_secret_unavailable",
-                        "Gemini secret is unavailable.",
-                        status_code=503,
-                        retryable=True,
-                    )
-                application.state.video_provider = GeminiVeoProvider(
-                    api_key=key,
-                    model=runtime.gemini_video_model,
-                    poll_seconds=runtime.video_poll_seconds,
-                )
-            else:
-                raise WorkflowError(
-                    "video_provider_invalid",
-                    "VIDEO_GENERATION_PROVIDER must be sora or gemini.",
-                    status_code=503,
-                )
-        return application.state.video_provider
+    def planner() -> LLMPlanner:
+        return provider(
+            "llm",
+            "OPENAI_API_KEY",
+            lambda key: LLMPlanner(
+                llm=LLMClient(key, base_url=runtime.openai_base_url),
+                planner_model=runtime.openai_model,
+            ),
+        )
+
+    def media_provider() -> ElevenLabsProvider:
+        return provider(
+            "elevenlabs",
+            "ELEVENLABS_API_KEY",
+            lambda key: ElevenLabsProvider(
+                api_key=key,
+                image_model=runtime.image_model,
+                transcription_model=runtime.transcription_model,
+            ),
+        )
+
+    def video_provider() -> ElevenLabsVideoProvider:
+        return provider(
+            "elevenlabs_video",
+            "ELEVENLABS_API_KEY",
+            lambda key: ElevenLabsVideoProvider(
+                api_key=key,
+                model=runtime.video_model,
+                resolution=runtime.video_resolution,
+                timeout_seconds=runtime.video_timeout_seconds,
+            ),
+        )
 
     @application.middleware("http")
     async def request_identity(request: Request, call_next):
@@ -308,6 +297,16 @@ def create_app(
             status_code=error.status_code,
             retryable=error.retryable,
             details=error.details,
+        )
+
+    @application.exception_handler(ProviderServiceError)
+    async def provider_error(request: Request, error: ProviderServiceError):
+        return _error_response(
+            request,
+            code=error.code,
+            message=str(error),
+            status_code=error.status_code,
+            retryable=error.retryable,
         )
 
     @application.exception_handler(RequestValidationError)
@@ -344,9 +343,9 @@ def create_app(
             ),
             "models": {
                 "planner": runtime.openai_model,
-                "image": runtime.openai_image_model,
+                "image": runtime.image_model,
                 "video": runtime.video_model,
-                "video_provider": runtime.video_generation_provider,
+                "video_provider": "elevenlabs",
                 "transcription": runtime.transcription_model,
             },
         }
@@ -362,7 +361,7 @@ def create_app(
         ] = None,
     ) -> dict[str, Any]:
         require_worker(worker_token)
-        result = await asyncio.to_thread(openai_provider().normalize, body.prompt)
+        result = await asyncio.to_thread(planner().normalize, body.prompt)
         return {
             "result": result.value,
             "request_id": result.request_id,
@@ -382,7 +381,7 @@ def create_app(
     ) -> dict[str, Any]:
         require_worker(worker_token)
         result = await asyncio.to_thread(
-            openai_provider().critique, body.bundle
+            planner().critique, body.bundle
         )
         return {
             "result": result.value,
@@ -417,14 +416,14 @@ def create_app(
                     status_code=422,
                 ) from error
             references.append(sanitized)
-        if len(references) > 12:
+        if len(references) > 10:
             raise WorkflowError(
                 "provider_proxy_too_many_references",
-                "At most 12 image references are allowed.",
+                "At most 10 image references are allowed.",
                 status_code=422,
             )
         result = await asyncio.to_thread(
-            openai_provider().generate,
+            media_provider().generate,
             prompt=prompt,
             references=references,
         )
@@ -454,11 +453,11 @@ def create_app(
                 "Transcription audio is empty or too large.",
                 status_code=422,
             )
-        with tempfile.NamedTemporaryFile(suffix=".wav") as handle:
-            handle.write(raw)
-            handle.flush()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audio.wav"
+            path.write_bytes(raw)
             text = await asyncio.to_thread(
-                openai_provider().transcribe, handle.name
+                media_provider().transcribe, path.as_posix()
             )
         return {"text": text}
 
@@ -479,10 +478,11 @@ def create_app(
         ] = None,
     ) -> Response:
         require_worker(worker_token)
-        if duration_seconds not in {4, 6, 8, 12, 16, 20}:
+        if duration_seconds not in runtime.video_durations:
             raise WorkflowError(
                 "provider_proxy_duration_invalid",
-                "Video duration must be 4, 6, 8, 12, 16, or 20 seconds.",
+                f"{runtime.video_model} cannot generate this duration. Use one of: "
+                f"{sorted(runtime.video_durations)}.",
                 status_code=422,
             )
         try:
@@ -507,24 +507,16 @@ def create_app(
             raise WorkflowError(
                 "provider_proxy_image_invalid", str(error), status_code=422
             ) from error
-        try:
-            value = await asyncio.to_thread(
-                video_provider().generate,
-                prompt=prompt,
-                negative_prompt=negative_prompt,
-                start_image=start,
-                end_image=end,
-                character_images=character_images[:3],
-                duration_seconds=duration_seconds,
-                seed=seed,
-            )
-        except ProviderServiceError as error:
-            raise WorkflowError(
-                error.code,
-                str(error),
-                status_code=error.status_code,
-                retryable=error.retryable,
-            ) from error
+        value = await asyncio.to_thread(
+            video_provider().generate,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            start_image=start,
+            end_image=end,
+            character_images=character_images[:3],
+            duration_seconds=duration_seconds,
+            seed=seed,
+        )
         return Response(
             value.value,
             media_type="video/mp4",
@@ -547,11 +539,7 @@ def create_app(
         body: CreateVideoJobRequest,
         idempotency_key: Annotated[str, Header(alias="Idempotency-Key")] = "",
     ) -> JobAccepted:
-        expected_profile = (
-            "sora_2_pro"
-            if runtime.video_generation_provider == "sora"
-            else "veo_3_1"
-        )
+        expected_profile = "elevenlabs_video"
         requested_profile = str(
             body.project.get("video_provider_profile") or expected_profile
         )

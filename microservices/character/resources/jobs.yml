@@ -32,13 +32,13 @@ resources:
         - name: events_table
           default: ${var.catalog_name}.${resources.schemas.character_schema.name}.character_generation_events
         - name: model
-          default: gpt-image-2-2026-04-21
+          default: gemini-3-pro-image
         - name: prompt_version
           default: character-v1
         - name: secret_scope
           default: ${resources.secret_scopes.character_secrets.name}
         - name: secret_key
-          default: openai_api_key
+          default: elevenlabs_api_key
         - name: openai_proxy_url
           default: ${var.openai_proxy_url}
         - name: openai_proxy_app_name

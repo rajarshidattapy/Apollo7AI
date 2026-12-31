@@ -36,51 +36,43 @@ def shot() -> ShotSpec:
     )
 
 
-def test_non_openai_mode_fails_closed() -> None:
-    registry = CinematicProviderRegistry(
+def registry(**overrides) -> CinematicProviderRegistry:
+    return CinematicProviderRegistry(
         Settings(
-            database_url="postgresql+asyncpg://unused",
-            cinematic_media_mode="unsupported",
+            _env_file=None, database_url="postgresql+asyncpg://unused", **overrides
         )
     )
 
-    with pytest.raises(RuntimeError, match="Only CINEMATIC_MEDIA_MODE=openai"):
-        registry.route_video(shot(), GenerationPurpose.PREVIEW)
 
-
-def test_openai_mode_reports_only_openai_capabilities_and_routes_sora() -> None:
-    registry = CinematicProviderRegistry(
-        Settings(
-            database_url="postgresql+asyncpg://unused",
-            cinematic_media_mode="openai",
-            openai_api_key="test-key",
+def test_unsupported_mode_fails_closed() -> None:
+    with pytest.raises(RuntimeError, match="Only CINEMATIC_MEDIA_MODE=elevenlabs"):
+        registry(cinematic_media_mode="unsupported").route_video(
+            shot(), GenerationPurpose.PREVIEW
         )
-    )
 
-    capabilities = {item.provider_id: item for item in registry.capabilities()}
-    route = registry.route_video(shot(), GenerationPurpose.FINAL)
 
-    assert capabilities["gpt_image_2"].configured is True
-    assert capabilities["openai_director"].configured is True
-    assert capabilities["openai_tts"].configured is True
-    assert capabilities["sora_2_pro"].configured is True
-    assert set(capabilities) == {
-        "openai_director",
-        "gpt_image_2",
-        "sora_2_pro",
-        "openai_tts",
+def test_media_is_routed_only_to_elevenlabs() -> None:
+    value = registry(openai_api_key="llm-key", elevenlabs_api_key="eleven-key")
+    configured = {item.provider_id: item.configured for item in value.capabilities()}
+
+    assert configured == {
+        "llm_director": True,
+        "elevenlabs_image": True,
+        "elevenlabs_video": True,
+        "elevenlabs_tts": True,
+        "sarvam_tts": False,
     }
-    assert route.provider_id == "sora_2_pro"
+    route = value.route_video(shot(), GenerationPurpose.FINAL)
+    assert route.provider_id == "elevenlabs_video"
 
 
-def test_openai_mode_fails_closed_without_api_key() -> None:
-    registry = CinematicProviderRegistry(
-        Settings(
-            database_url="postgresql+asyncpg://unused",
-            cinematic_media_mode="openai",
-            openai_api_key=None,
+def test_older_env_files_that_say_openai_now_use_elevenlabs() -> None:
+    value = registry(cinematic_media_mode="openai")
+    assert value.settings.cinematic_media_mode == "elevenlabs"
+
+
+def test_video_fails_closed_without_api_key() -> None:
+    with pytest.raises(RuntimeError, match="ELEVENLABS_API_KEY"):
+        registry(openai_api_key="llm-key").route_video(
+            shot(), GenerationPurpose.FINAL
         )
-    )
-
-    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
-        registry.route_video(shot(), GenerationPurpose.FINAL)

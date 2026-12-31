@@ -3,7 +3,7 @@
 This directory is a standalone Databricks App and Lakeflow Jobs bundle. It
 accepts the existing Orpheus project JSON without rewriting it, resolves
 completed character jobs, validates and enriches a versioned production plan,
-generates shot-boundary images for human approval, generates short Veo clips,
+generates shot-boundary images for human approval, generates short clips with ElevenLabs,
 critic-reviews them, and assembles the completed project.
 
 Character creation is intentionally outside this service. Every character must
@@ -16,13 +16,13 @@ already have a completed, checksum-valid `angle_grid` in the character service.
 2. Missing or incomplete characters create a durable `blocked_characters` job.
    No provider or Lakeflow generation call is made while it is blocked.
 3. The preprocessing Lakeflow job snapshots character assets, enriches the plan
-   with the OpenAI Responses API, verifies protected source invariants, and
-   generates versioned shot-boundary images with GPT Image.
+   with the configured OpenAI-compatible LLM, verifies protected source invariants, and
+   generates versioned shot-boundary images with ElevenLabs.
 4. The trusted backend polls the aggregate job resource and submits exact image
    versions and SHA-256 checksums when approving a scene.
-5. Approval atomically queues one scene-generation job. Veo creates 4, 6, or
-   8-second anchored clips, which are normalized and evaluated by an OpenAI
-   multimodal critic. One timestamp-guided creative retry is automatic.
+5. Approval atomically queues one scene-generation job. ElevenLabs creates
+   anchored clips (4, 6, or 8 seconds with the default Veo model), which are
+   normalized and evaluated by a multimodal LLM critic. One timestamp-guided creative retry is automatic.
 6. Passing scene videos publish automatically. When every scene passes, the
    assembly job publishes the final H.264/AAC project MP4 and writes its
    manifest last.
@@ -135,9 +135,9 @@ shared continuous-shot boundary is one immutable asset reused byte-for-byte by
 both neighboring shots. Revising it invalidates every approval that references
 it.
 
-Uploaded audio is the authoritative final scene mix, not a Veo conditioning
+Uploaded audio is the authoritative final scene mix, not a video-model conditioning
 input. It must be WAV, MP3, M4A, AAC, or FLAC and match the scene duration within
-250 ms. If omitted, Veo native audio is retained.
+250 ms. If omitted, the native audio is retained.
 
 ## Local contract verification
 
@@ -160,9 +160,9 @@ VIDEO_VOLUME_PATH=.local-video-volume \
 
 Local API mode uses a static ready-character adapter and records queued jobs; it
 is intended for frontend and contract work. Directly invoking the worker CLI
-without a provider proxy requires `OPENAI_API_KEY` for the default Sora route
-and spends provider credit. The Gemini fallback additionally requires
-`GEMINI_API_KEY`.
+without a provider proxy requires `OPENAI_API_KEY` (any OpenAI-compatible
+provider, chosen with `OPENAI_BASE_URL` and `OPENAI_MODEL`) and
+`ELEVENLABS_API_KEY`, and spends provider credit.
 
 The deployed paid smoke test is opt-in. Its request file must contain real,
 completed character job IDs:
@@ -177,7 +177,7 @@ VIDEO_INTEGRATION_REQUEST="/absolute/path/to/staging-request.json" \
 
 This stops at generated approval images by default. Add
 `VIDEO_INTEGRATION_APPROVE_FIRST_SCENE=1` to approve the first scene and incur a
-Veo generation charge.
+video generation charge.
 
 The former project-specific renderer is now an API smoke client:
 
@@ -205,11 +205,11 @@ Prerequisites:
 - A deployed Character App. The Video App control-plane and Lakeflow worker
   identities need `CAN_USE`; character assets remain protected behind its
   service endpoint.
-- The Video App identity needs `READ` on the existing character-service OpenAI
-  secret. The OpenAI value is referenced, never copied into source or bundle
+- The Video App identity needs `READ` on the existing character-service
+  `elevenlabs_api_key` secret. The value is referenced, never copied into source or bundle
   variables.
-- App egress to OpenAI (and Gemini when the fallback is enabled), and Lakeflow
-  egress to both private
+- App egress to `api.elevenlabs.io`, the signed download URLs it returns, and
+  your LLM provider, and Lakeflow egress to both private
   Databricks Apps and the configured Python package index.
 - `SELECT` access to `system.billing.usage` and
   `system.billing.list_prices` for the worker identity used by the hourly cost
@@ -237,15 +237,14 @@ databricks bundle deploy -t dev \
   --var provider_proxy_url=<private-video-app-url>
 ```
 
-The Sora route reuses the existing `openai_api_key` secret referenced by the
-Video App. Populate the fallback Video secret scope after its first creation
-only when Gemini is enabled:
+The App reuses the `elevenlabs_api_key` secret in the character-service scope.
+Populate the Video secret scope after its first creation:
 
 ```bash
 databricks secrets put-secret \
   orpheus_video_secrets \
-  gemini_api_key \
-  --string-value "$GEMINI_API_KEY"
+  openai_api_key \
+  --string-value "$OPENAI_API_KEY"
 
 WORKER_PROXY_TOKEN="$(openssl rand -hex 32)"
 databricks secrets put-secret \
@@ -277,39 +276,29 @@ are derived from the bound Volume catalog and schema, so the same `app.yaml`
 works across bundle targets.
 
 Lakeflow workers receive an App-audience token and a narrow worker proxy token;
-they never receive OpenAI or Gemini credentials. The Video App is the only
+they never receive LLM or ElevenLabs credentials. The Video App is the only
 provider egress point and its internal provider routes are omitted from OpenAPI.
 
 ## Models and review policy
 
-Server-owned model defaults are `gpt-5.6`, `gpt-image-2`,
-`gpt-4o-transcribe`, and `sora-2-pro`. They are recorded by the workflow and
-cannot be selected by the browser.
+The LLM is any OpenAI-compatible provider: set `OPENAI_BASE_URL`,
+`OPENAI_API_KEY`, and `OPENAI_MODEL` (default `gpt-5.6`). The critic sends video
+frames, so the model must accept image input. If a provider does not support
+strict JSON schemas, the service falls back to JSON mode and then plain text.
 
-Sora 2 Pro is requested at 1920×1080. Provider durations are 4, 8, 12, 16, or
-20 seconds; editorial scenes are trimmed individually before assembly, so
-provider padding never deletes the final story beats. Sora does not accept an
-explicit last frame, so the approved final boundary remains critic evidence.
-The current API rejects input images containing human faces; human-character
-productions keep `OPENAI_VIDEO_USE_INPUT_REFERENCE=false`, while verified
-non-human productions may enable it.
+Images, video, and transcription come only from ElevenLabs. The defaults are
+`gemini-3-pro-image`, `veo-3.1-fast-generate-001`, and `scribe_v2`. Models are
+recorded by the workflow and cannot be selected by the browser. The image and
+video API needs an ElevenLabs Pro plan or above.
 
-OpenAI has announced the shutdown of Sora 2, Sora 2 Pro, and the Videos API on
-September 24, 2026, with no replacement listed. `VIDEO_GENERATION_PROVIDER`
-keeps this integration replaceable without changing project, approval, asset,
-or delivery contracts.
+Clip lengths follow the video model: 4, 6, or 8 seconds for `veo-*`, 4-15 seconds
+for Seedance 2.0, and 4-30 seconds for Seedance 2.5. ElevenLabs enables the
+ByteDance models for API use only on request. To change the model, set both
+`ELEVENLABS_VIDEO_MODEL` in `app.yaml` and the `video_model` bundle variable.
 
-For the fallback route, the `*-preview` Veo code is required for Gemini API-key access;
-`veo-3.1-generate-001` is the Vertex AI model code. Gemini currently supports
-native 1080p only for 8-second generations, so 4/6-second clips are requested
-at 720p and deterministically normalized/upscaled to the 1080p project profile.
-The Gemini Developer API does not accept Veo's `seed` setting. The workflow
-records its derived seed for audit and future Vertex AI use, but API-key
-generations are not seed-deterministic.
-An eight-second shot without a final anchor can pass up to three character
-angle grids in Veo reference-image mode. Final-anchor shots carry identity
-through the approved boundary images because Veo reference-image and
-interpolation constraints are not combined.
+Each clip is conditioned on its approved start frame, and on its approved end
+frame when the shot requires one. Frames and character reference images cannot
+be combined, so identity is carried by the approved frames.
 
 The critic passes only when it reports no critical issue and meets all of:
 
@@ -324,7 +313,7 @@ approved image snapshot unchanged.
 
 ## Security note
 
-Rotate any OpenAI, Gemini, or ElevenLabs key that has ever been pasted into
+Rotate any LLM or ElevenLabs key that has ever been pasted into
 chat, terminal output, or source history before deployment. Store replacements
 only in the relevant service secret scope. Never put provider keys in frontend
 code, request JSON, bundle variables, worker parameters, or smoke-client

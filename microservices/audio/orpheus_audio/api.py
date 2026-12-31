@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import uuid
-from dataclasses import dataclass
+import wave
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -16,9 +18,25 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from . import sarvam
+
+LOGGER = logging.getLogger("orpheus_audio")
+
 
 def _env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
+
+
+def _env_map(name: str) -> dict[str, str]:
+    try:
+        value = json.loads(_env(name) or "{}")
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"{name} must be valid JSON") from error
+    if not isinstance(value, dict) or not all(
+        isinstance(item, str) for item in value.values()
+    ):
+        raise RuntimeError(f"{name} must map names to voices")
+    return value
 
 
 @dataclass(frozen=True)
@@ -33,20 +51,15 @@ class Settings:
     music_prompt: str
     music_gain: float
     enable_music: bool
+    # Fallback speech for when ElevenLabs has no key or fails.
+    sarvam_api_key: str = ""
+    sarvam_model: str = "bulbul:v3"
+    sarvam_speaker: str = "shubh"
+    sarvam_language_code: str = "en-IN"
+    sarvam_speaker_map: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls) -> Settings:
-        try:
-            voice_map = json.loads(_env("ELEVENLABS_VOICE_MAP_JSON", "{}"))
-        except json.JSONDecodeError as error:
-            raise RuntimeError(
-                "ELEVENLABS_VOICE_MAP_JSON must be valid JSON"
-            ) from error
-        if not isinstance(voice_map, dict) or not all(
-            isinstance(key, str) and isinstance(value, str)
-            for key, value in voice_map.items()
-        ):
-            raise RuntimeError("ELEVENLABS_VOICE_MAP_JSON must map names to voice IDs")
         return cls(
             api_key=_env("ELEVENLABS_API_KEY"),
             service_token=_env("AUDIO_SERVICE_TOKEN"),
@@ -57,7 +70,7 @@ class Settings:
                 "ELEVENLABS_DEFAULT_VOICE_ID",
                 "JBFqnCBsd6RMkjVDRZzb",
             ),
-            voice_map=voice_map,
+            voice_map=_env_map("ELEVENLABS_VOICE_MAP_JSON"),
             dialogue_model=_env("ELEVENLABS_DIALOGUE_MODEL", "eleven_v3"),
             music_model=_env("ELEVENLABS_MUSIC_MODEL", "music_v1"),
             music_prompt=_env(
@@ -71,6 +84,11 @@ class Settings:
             music_gain=float(_env("ELEVENLABS_MUSIC_GAIN", "0.16")),
             enable_music=_env("ELEVENLABS_ENABLE_MUSIC", "true").lower()
             in {"1", "true", "yes"},
+            sarvam_api_key=_env("SARVAM_API_KEY"),
+            sarvam_model=_env("SARVAM_TTS_MODEL", "bulbul:v3"),
+            sarvam_speaker=_env("SARVAM_SPEAKER", "shubh"),
+            sarvam_language_code=_env("SARVAM_LANGUAGE_CODE", "en-IN"),
+            sarvam_speaker_map=_env_map("SARVAM_SPEAKER_MAP_JSON"),
         )
 
 
@@ -90,7 +108,7 @@ SCENE_HEADER = re.compile(r"^\[SCENE\s+", re.IGNORECASE)
 SPEAKER_LINE = re.compile(r"^([^:\[\]]{1,80}):\s*(.+)$")
 
 
-class ElevenLabsAudioRenderer:
+class AudioRenderer:
     def __init__(
         self,
         settings: Settings,
@@ -189,7 +207,7 @@ class ElevenLabsAudioRenderer:
         self,
         lines: list[DialogueLine],
         target: Path,
-    ) -> dict[str, str]:
+    ) -> None:
         with httpx.Client(
             base_url="https://api.elevenlabs.io",
             timeout=600,
@@ -212,7 +230,56 @@ class ElevenLabsAudioRenderer:
             )
             response.raise_for_status()
             target.write_bytes(response.content)
-        return {item.speaker: item.voice_id for item in lines}
+
+    def _sarvam_dialogue(
+        self, lines: list[DialogueLine], target: Path, ffmpeg: str
+    ) -> list[DialogueLine]:
+        speakers = self.settings.sarvam_speaker_map
+        lines = [
+            line.model_copy(
+                update={
+                    "voice_id": speakers.get(line.speaker)
+                    or speakers.get("Narrator")
+                    or self.settings.sarvam_speaker
+                }
+            )
+            for line in lines
+        ]
+        source = target.with_suffix(".wav")
+        with wave.open(source.as_posix(), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(sarvam.SAMPLE_RATE)
+            for line in lines:
+                output.writeframes(
+                    sarvam.synthesize_pcm(
+                        line.text,
+                        api_key=self.settings.sarvam_api_key,
+                        speaker=line.voice_id,
+                        model=self.settings.sarvam_model,
+                        language_code=self.settings.sarvam_language_code,
+                        transport=self.transport,
+                    )
+                )
+        self._run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
+            + ["-i", source.as_posix(), "-b:a", "192k", target.as_posix()]
+        )
+        return lines
+
+    def _speech(
+        self, lines: list[DialogueLine], target: Path, ffmpeg: str
+    ) -> tuple[str, list[DialogueLine]]:
+        """ElevenLabs first, then Sarvam when ElevenLabs is unavailable."""
+        if self.settings.api_key or not self.settings.sarvam_api_key:
+            try:
+                self._dialogue(lines, target)
+                return "elevenlabs", lines
+            except httpx.HTTPError as error:
+                if not self.settings.sarvam_api_key:
+                    raise
+                LOGGER.warning("ElevenLabs speech failed (%s); using Sarvam.", error)
+        return "sarvam", self._sarvam_dialogue(lines, target, ffmpeg)
 
     def _music(self, *, duration: float, target: Path) -> None:
         with httpx.Client(
@@ -301,10 +368,13 @@ class ElevenLabsAudioRenderer:
         output = self.settings.volume_root / job_id
         output.mkdir(parents=True, exist_ok=False)
         dialogue = output / "dialogue.mp3"
-        voices = self._dialogue(lines, dialogue)
+        provider, lines = self._speech(lines, dialogue, ffmpeg)
         dialogue_duration = self._duration(dialogue)
         final_mix = output / "final.mp3"
-        has_music = bool(music and self.settings.enable_music)
+        # Music only comes from ElevenLabs, so skip it when ElevenLabs is down.
+        has_music = bool(
+            music and self.settings.enable_music and provider == "elevenlabs"
+        )
         if has_music:
             score = output / "score.mp3"
             self._music(duration=dialogue_duration, target=score)
@@ -346,12 +416,13 @@ class ElevenLabsAudioRenderer:
         )
         return {
             "job": job_id,
+            "provider": provider,
             "duration": round(duration, 3),
             "duration_seconds": round(duration, 3),
             "audio_url": f"/out/{job_id}/final.mp3",
             "srt_url": f"/out/{job_id}/captions.srt",
             "has_music": has_music,
-            "voices": voices,
+            "voices": {item.speaker: item.voice_id for item in lines},
             "captions": captions,
             "cue_sheet": cue_sheet,
         }
@@ -360,10 +431,10 @@ class ElevenLabsAudioRenderer:
 def create_app(
     runtime: Settings | None = None,
     *,
-    renderer: ElevenLabsAudioRenderer | None = None,
+    renderer: AudioRenderer | None = None,
 ) -> FastAPI:
     settings = runtime or Settings.from_env()
-    service = renderer or ElevenLabsAudioRenderer(settings)
+    service = renderer or AudioRenderer(settings)
     app = FastAPI(
         title="Orpheus Cinematic Audio",
         version="0.1.0",
@@ -379,7 +450,8 @@ def create_app(
         return {
             "status": "ok",
             "provider": "elevenlabs",
-            "configured": bool(settings.api_key),
+            "configured": bool(settings.api_key or settings.sarvam_api_key),
+            "fallback_provider": "sarvam" if settings.sarvam_api_key else None,
             "dialogue_model": settings.dialogue_model,
             "music_model": settings.music_model,
         }
@@ -398,7 +470,11 @@ def create_app(
             )
             raise HTTPException(
                 status_code=status_code,
-                detail="ElevenLabs audio generation failed",
+                detail="Speech generation failed",
+            ) from error
+        except httpx.TransportError as error:
+            raise HTTPException(
+                status_code=503, detail="The speech provider could not be reached"
             ) from error
         except (OSError, RuntimeError, ValueError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
