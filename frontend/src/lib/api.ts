@@ -138,6 +138,24 @@ export async function createProject(
   return res.json();
 }
 
+export type ProjectSummary = {
+  id: string;
+  title: string;
+  status: string;
+  genre: string | null;
+  episode_number: number | null;
+  created_at: string;
+};
+
+/** The signed-in user's projects, newest first. */
+export async function listProjects(
+  getToken: GetToken,
+): Promise<ProjectSummary[]> {
+  const res = await backendFetch("/v1/projects", {}, getToken);
+  if (!res.ok) throw new Error(formatApiError(await res.text()));
+  return res.json();
+}
+
 export async function getProject(
   getToken: GetToken,
   projectId: string,
@@ -345,40 +363,6 @@ export async function fetchCharacterAssetObjectUrl(
   if (!res.ok) throw new Error("Failed to load character asset");
   const blob = await res.blob();
   return URL.createObjectURL(blob);
-}
-
-/** @deprecated Legacy GenAI story helper — prefer /v1/projects + sources */
-export async function generateStory(
-  prompt: string,
-  getToken?: GetToken,
-): Promise<{ story: string; id: string }> {
-  const res = await backendFetch(
-    "/api/stories/generate",
-    {
-      method: "POST",
-      body: JSON.stringify({ prompt }),
-    },
-    getToken,
-  );
-  if (!res.ok) throw new Error("Failed to generate story");
-  return res.json();
-}
-
-/** @deprecated Legacy list helper — prefer /v1/projects */
-export async function listStories(
-  getToken?: GetToken,
-): Promise<{ stories: Story[] }> {
-  const res = await backendFetch("/api/stories", {}, getToken);
-  if (!res.ok) throw new Error("Failed to fetch stories");
-  return res.json();
-}
-
-export interface Story {
-  id: string;
-  title: string;
-  prompt: string;
-  content: string;
-  created_at: string;
 }
 
 export type Continuity = {

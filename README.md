@@ -380,7 +380,7 @@ Interactive docs at `/docs`. All project-scoped routes live under `/v1/projects/
 
 ```text
 GET    /v1/auth/me
-POST   /v1/projects                                   GET/PATCH /v1/projects/{id}
+GET/POST /v1/projects                                 GET/PATCH /v1/projects/{id}
 POST   /v1/projects/{id}/run                          POST /v1/projects/{id}/cancel
 GET    /v1/projects/{id}/status
 

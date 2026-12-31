@@ -65,6 +65,17 @@ class ProjectService:
             )
         return _to_response(project)
 
+    async def list_projects(
+        self, session: AsyncSession, owner_id: str
+    ) -> list[ProjectResponse]:
+        result = await session.execute(
+            select(ProjectORM)
+            .where(ProjectORM.owner_id == owner_id, ProjectORM.deleted_at.is_(None))
+            .order_by(ProjectORM.created_at.desc())
+            .limit(100)
+        )
+        return [_to_response(project) for project in result.scalars()]
+
     async def get(
         self,
         session: AsyncSession,

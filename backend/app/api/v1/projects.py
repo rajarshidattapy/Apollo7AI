@@ -28,6 +28,15 @@ async def create_project(
     return await project_service.create(session, owner_id, data)
 
 
+@router.get("", response_model=list[ProjectResponse])
+async def list_projects(
+    owner_id=Depends(get_current_user_id),
+    session: AsyncSession = Depends(get_db),
+) -> list[ProjectResponse]:
+    """The signed-in user's newest 100 projects."""
+    return await project_service.list_projects(session, owner_id)
+
+
 @router.get("/{project_id}", response_model=ProjectResponse)
 async def get_project(
     project_id: str,

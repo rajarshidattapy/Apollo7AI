@@ -1,20 +1,34 @@
 "use client";
 
+import { useAuth } from "@clerk/nextjs";
 import { useEffect, useState } from "react";
-import { listStories, type Story } from "@/lib/api";
+import { listProjects, type ProjectSummary } from "@/lib/api";
 import Link from "next/link";
 
 export default function LibraryPage() {
-  const [stories, setStories] = useState<Story[]>([]);
+  const { getToken, isLoaded, isSignedIn } = useAuth();
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    listStories()
-      .then((data) => setStories(data.stories))
-      .catch(() => setError("Could not load stories. Is the backend running?"))
-      .finally(() => setLoading(false));
-  }, []);
+    if (!isLoaded) return;
+    if (!isSignedIn) {
+      setProjects([]);
+      setLoading(false);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    setError(null);
+    listProjects(getToken)
+      .then((data) => active && setProjects(data))
+      .catch(() => active && setError("Could not load your projects. Try again."))
+      .finally(() => active && setLoading(false));
+    return () => {
+      active = false;
+    };
+  }, [getToken, isLoaded, isSignedIn]);
 
   return (
     <div className="mx-auto max-w-3xl px-6 py-16 md:px-10 md:py-20">
@@ -27,7 +41,7 @@ export default function LibraryPage() {
             Library
           </h1>
           <p className="mt-4 text-sm text-arena-sepia">
-            Generated seeds and scripts held for production.
+            Every project you have started, newest first.
           </p>
         </div>
         <Link
@@ -57,14 +71,14 @@ export default function LibraryPage() {
             href="/projects"
             className="mt-4 inline-block font-mono text-[11px] uppercase tracking-[0.16em] text-arena-sun"
           >
-            Create first story →
+            Open Studio →
           </Link>
         </div>
       ) : null}
 
-      {!loading && !error && stories.length === 0 ? (
+      {!loading && !error && projects.length === 0 ? (
         <div className="mt-12 border border-arena-line-dark bg-arena-ink p-10 cutout">
-          <p className="font-display text-3xl text-arena-parchment">No stories yet</p>
+          <p className="font-display text-3xl text-arena-parchment">{isSignedIn ? "No projects yet" : "Sign in to see your projects"}</p>
           <p className="mt-3 max-w-sm text-sm text-arena-sepia">
             Open Studio and give the Director a premise to begin.
           </p>
@@ -77,24 +91,28 @@ export default function LibraryPage() {
         </div>
       ) : null}
 
-      {!loading && stories.length > 0 ? (
+      {!loading && !error && projects.length > 0 ? (
         <ul className="mt-10 divide-y divide-arena-line-dark border border-arena-line-dark">
-          {stories.map((story) => (
-            <li key={story.id} className="bg-arena-ink px-5 py-5">
+          {projects.map((project) => (
+            <li key={project.id} className="bg-arena-ink px-5 py-5">
               <div className="flex items-start justify-between gap-4">
                 <h2 className="font-display text-2xl text-arena-parchment">
-                  {story.title}
+                  {project.title}
                 </h2>
                 <time className="font-mono text-[10px] uppercase tracking-[0.14em] text-arena-sepia">
-                  {new Date(story.created_at).toLocaleDateString()}
+                  {new Date(project.created_at).toLocaleDateString()}
                 </time>
               </div>
               <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.14em] text-arena-sepia">
-                Prompt
-              </p>
-              <p className="mt-1 text-sm text-arena-sepia">{story.prompt}</p>
-              <p className="mt-3 line-clamp-3 text-sm text-arena-parchment/80">
-                {story.content}
+                {[
+                  project.status.replaceAll("_", " "),
+                  project.genre,
+                  project.episode_number
+                    ? `Episode ${project.episode_number}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </p>
             </li>
           ))}
