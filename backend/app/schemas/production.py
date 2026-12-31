@@ -75,6 +75,8 @@ class CinematicProjectResponse(BaseModel):
     budget_limit_usd: float | None
     estimated_cost_usd: float
     actual_cost_usd: float
+    series_id: UUID | None
+    episode_number: int | None
     artifacts: list[ArtifactResponse]
     tasks: list[ProductionTaskResponse]
     created_at: datetime

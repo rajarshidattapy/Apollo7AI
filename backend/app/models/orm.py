@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -31,6 +32,11 @@ class TimestampMixin:
 
 class ProjectORM(TimestampMixin, Base):
     __tablename__ = "projects"
+    __table_args__ = (
+        UniqueConstraint(
+            "series_id", "episode_number", name="uq_projects_series_episode"
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True), primary_key=True, default=uuid4
@@ -58,6 +64,10 @@ class ProjectORM(TimestampMixin, Base):
     deleted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    series_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("story_series.id"), nullable=True
+    )
+    episode_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     sources: Mapped[list["SourceAssetORM"]] = relationship(back_populates="project")
     workflow_runs: Mapped[list["WorkflowRunORM"]] = relationship(
@@ -397,3 +407,80 @@ class ProductionTaskORM(TimestampMixin, Base):
     estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
     actual_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class StorySeriesORM(TimestampMixin, Base):
+    """Episodes that share one continuity knowledge graph."""
+
+    __tablename__ = "story_series"
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    owner_id: Mapped[str] = mapped_column(String(255), index=True)
+
+
+class KnowledgeEntityORM(TimestampMixin, Base):
+    __tablename__ = "kg_entities"
+    __table_args__ = (
+        UniqueConstraint("series_id", "key", name="uq_kg_entities_series_key"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    series_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("story_series.id", ondelete="CASCADE")
+    )
+    type: Mapped[str] = mapped_column(String(32))
+    key: Mapped[str] = mapped_column(String(128))
+    name: Mapped[str] = mapped_column(String(512))
+
+
+class KnowledgeFactORM(TimestampMixin, Base):
+    """The value of one predicate as an episode established it."""
+
+    __tablename__ = "kg_facts"
+    __table_args__ = (
+        UniqueConstraint(
+            "entity_id", "predicate", "episode", name="uq_kg_facts_observation"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    entity_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("kg_entities.id", ondelete="CASCADE")
+    )
+    predicate: Mapped[str] = mapped_column(String(64))
+    value: Mapped[Any] = mapped_column(JSONB)
+    episode: Mapped[int] = mapped_column(Integer)
+    stage: Mapped[str] = mapped_column(String(32))
+    # None, or open | accepted | rejected when it contradicts an earlier episode.
+    conflict: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+
+class KnowledgeLinkORM(TimestampMixin, Base):
+    """Two entities that share a scene in an episode."""
+
+    __tablename__ = "kg_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_id", "target_id", "episode", "stage", name="uq_kg_links_scene"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid4
+    )
+    source_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("kg_entities.id", ondelete="CASCADE")
+    )
+    target_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("kg_entities.id", ondelete="CASCADE"),
+        index=True,
+    )
+    episode: Mapped[int] = mapped_column(Integer)
+    stage: Mapped[str] = mapped_column(String(32))

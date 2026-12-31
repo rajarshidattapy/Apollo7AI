@@ -111,6 +111,8 @@ export type ProjectCreateBody = {
   target_audience?: string;
   target_duration_seconds?: number;
   output_formats?: Array<"audio" | "video" | "both">;
+  /** Makes this project the next episode of that project's series. */
+  continues_project_id?: string;
   creative_preferences?: {
     tone?: string[];
     visual_style?: string | null;
@@ -377,4 +379,56 @@ export interface Story {
   prompt: string;
   content: string;
   created_at: string;
+}
+
+export type Continuity = {
+  series_id: string | null;
+  episode_number: number | null;
+  episodes: Array<{ number: number; project_id: string; title: string }>;
+  entities: Array<{
+    key: string;
+    type: string;
+    name: string;
+    last_episode: number;
+    facts: Record<string, unknown>;
+  }>;
+  conflicts: Array<{
+    id: string;
+    entity: string;
+    predicate: string;
+    episode: number;
+    value: unknown;
+    previous_episode: number | null;
+    previous_value: unknown;
+  }>;
+};
+
+async function readContinuity(res: Response): Promise<Continuity> {
+  if (!res.ok) throw new Error(formatApiError(await res.text()));
+  return res.json();
+}
+
+/** Facts the series has established up to this project. */
+export async function fetchContinuity(
+  getToken: GetToken,
+  projectId: string,
+): Promise<Continuity> {
+  return readContinuity(
+    await backendFetch(`/v1/projects/${projectId}/continuity`, {}, getToken),
+  );
+}
+
+export async function resolveContinuityConflict(
+  getToken: GetToken,
+  projectId: string,
+  conflictId: string,
+  decision: "accepted" | "rejected",
+): Promise<Continuity> {
+  return readContinuity(
+    await backendFetch(
+      `/v1/projects/${projectId}/continuity/conflicts/${conflictId}`,
+      { method: "POST", body: JSON.stringify({ decision }) },
+      getToken,
+    ),
+  );
 }

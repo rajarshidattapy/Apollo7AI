@@ -200,6 +200,31 @@ class DatabricksProviderProxy:
             model=response.headers.get("X-Provider-Model", self.model),
         )
 
+    def predict(self, video: bytes) -> dict[str, Any]:
+        response = httpx.post(
+            f"{self.proxy_url}/api/internal/providers/tribe",
+            headers=self._headers(),
+            files={"video": ("clip.mp4", video, "video/mp4")},
+            timeout=660.0,
+            follow_redirects=False,
+        )
+        return self._decode(response)
+
+    def swap(self, source: bytes, target: bytes) -> bytes:
+        response = httpx.post(
+            f"{self.proxy_url}/api/internal/providers/facefusion",
+            headers=self._headers(),
+            files={
+                "source": ("source.png", source, "image/png"),
+                "target": ("target.png", target, "image/png"),
+            },
+            timeout=660.0,
+            follow_redirects=False,
+        )
+        if response.status_code >= 300:
+            self._decode(response)
+        return response.content
+
     def video_adapter(self) -> ProxyVideoAdapter:
         return ProxyVideoAdapter(self)
 

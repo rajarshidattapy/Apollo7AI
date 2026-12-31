@@ -86,6 +86,14 @@ class Settings(BaseSettings):
     # Character name -> speaker name.
     sarvam_speaker_map_json: dict[str, str] = Field(default_factory=dict)
 
+    # --- Hosted on Modal ---
+    # TRIBE v2 reviews clips for engagement, alongside the LLM critic.
+    tribe_url: str | None = None
+    tribe_token: str | None = None
+    # FaceFusion locks a character's approved face onto shot keyframes.
+    facefusion_url: str | None = None
+    facefusion_token: str | None = None
+
     object_storage_endpoint: str | None = None
     object_storage_bucket: str = "orpheus-assets"
     object_storage_access_key: str | None = None
@@ -114,6 +122,9 @@ class Settings(BaseSettings):
     )
     video_service_token: str | None = None
     video_service_timeout_seconds: float = 120.0
+
+    # Most tokens of earlier-episode facts added to one LLM call.
+    kg_context_token_budget: int = Field(default=1200, ge=100)
 
     director_min_score: float = 7.5
     max_scene_revisions: int = 2
@@ -146,6 +157,10 @@ class Settings(BaseSettings):
         "openai_screenplay_model",
         "elevenlabs_api_key",
         "sarvam_api_key",
+        "tribe_url",
+        "tribe_token",
+        "facefusion_url",
+        "facefusion_token",
         mode="before",
     )
     @classmethod

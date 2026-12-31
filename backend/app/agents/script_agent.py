@@ -1,16 +1,17 @@
-import json
 import time
 from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import AgentContext, AgentResult
+from app.agents.prompts.canon import canon_section
 from app.agents.prompts.screenplay_prompts import (
     GENERATE_SYSTEM_PROMPT,
     GENERATE_USER_TEMPLATE,
     TWEAK_SYSTEM_PROMPT,
     TWEAK_USER_TEMPLATE,
 )
+from app.core.knowledge_graph import compact_json
 from app.domain.screenplay import Screenplay, ScreenplayParameters, ScriptAnalysis
 from app.integrations.llm.client import is_llm_configured
 from app.integrations.llm.structured_output import complete_json, complete_structured
@@ -37,7 +38,12 @@ class ScreenplayAgent:
 
         if is_llm_configured():
             return await self._generate_llm(
-                script_text, analysis, parameters, title, version
+                script_text,
+                analysis,
+                parameters,
+                title,
+                version,
+                canon=context.inputs.get("canon", ""),
             )
         return self._generate_mock(script_text, analysis, parameters, title, version)
 
@@ -48,13 +54,14 @@ class ScreenplayAgent:
         parameters: ScreenplayParameters,
         title: str,
         version: int,
+        canon: str,
     ) -> AgentResult[Screenplay]:
         user_prompt = GENERATE_USER_TEMPLATE.format(
             script_text=script_text[:50000],
-            analysis_json=json.dumps(analysis.model_dump(mode="json"), indent=2),
-            parameters_json=json.dumps(parameters.model_dump(mode="json"), indent=2),
+            analysis_json=compact_json(analysis.model_dump(mode="json")),
+            parameters_json=compact_json(parameters.model_dump(mode="json")),
             title=title,
-        )
+        ) + canon_section(canon)
         screenplay, usage = await complete_structured(
             system_prompt=GENERATE_SYSTEM_PROMPT,
             user_prompt=user_prompt,
@@ -170,9 +177,9 @@ class ScreenplayAgent:
     ) -> AgentResult[Screenplay]:
         user_prompt = TWEAK_USER_TEMPLATE.format(
             instruction=instruction,
-            parameters_json=json.dumps(parameters.model_dump(mode="json"), indent=2),
-            preserve_list=json.dumps(preserve),
-            screenplay_json=json.dumps(current.model_dump(mode="json"), indent=2),
+            parameters_json=compact_json(parameters.model_dump(mode="json")),
+            preserve_list=compact_json(preserve),
+            screenplay_json=compact_json(current.model_dump(mode="json")),
         )
         llm_result = await complete_json(
             system_prompt=TWEAK_SYSTEM_PROMPT,

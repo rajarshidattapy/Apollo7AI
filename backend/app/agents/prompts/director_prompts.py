@@ -69,7 +69,8 @@ CREATIVE VISION:
 SCENE PLAN / SCREENPLAY SCENE:
 {scene_json}
 
-PROJECT CONTINUITY CONTEXT (sibling scenes, prior reviews, locked rules):
+PROJECT CONTINUITY CONTEXT (sibling scenes, prior reviews, locked rules, and
+series_canon: facts from earlier episodes that this scene must not contradict):
 {continuity_context_json}
 
 ASSET DESCRIPTIONS / URLS:

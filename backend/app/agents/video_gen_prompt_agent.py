@@ -1,9 +1,10 @@
-import json
 import re
 from uuid import UUID
 
 from app.agents.base import AgentContext, AgentResult
+from app.agents.prompts.canon import canon_section
 from app.agents.prompts.video_gen_prompts import VIDEO_GEN_SYSTEM_PROMPT, VIDEO_GEN_USER_TEMPLATE
+from app.core.knowledge_graph import compact_json, normalize_name
 from app.domain.video_gen_prompt import (
     CameraAnglePrompt,
     CharacterVideoPrompt,
@@ -31,12 +32,25 @@ class VideoGenPromptAgent:
         title = context.inputs.get("title") or screenplay.get("title") or "Untitled"
         project_id: UUID = context.project_id
         style_bible = context.inputs.get("style_bible") or {}
+        # Characters whose look earlier episodes settled.
+        known: list[CharacterVideoPrompt] = context.inputs.get("known_characters") or []
 
         if is_llm_configured():
-            result = await self._llm(title, screenplay, style_bible)
+            result = await self._llm(
+                title, screenplay, style_bible, context.inputs.get("canon", ""), known
+            )
         else:
             result = self._mock(title, screenplay)
 
+        known_names = {normalize_name(item.name) for item in known}
+        result.data.character_prompts = [
+            *known,
+            *(
+                item
+                for item in result.data.character_prompts
+                if normalize_name(item.name) not in known_names
+            ),
+        ]
         package = self._assemble(project_id, screenplay, result.data)
         return AgentResult(
             data=package,
@@ -53,13 +67,20 @@ class VideoGenPromptAgent:
         title: str,
         screenplay: dict,
         style_bible: dict,
+        canon: str,
+        known: list[CharacterVideoPrompt],
     ) -> AgentResult[VideoGenPromptLLMOutput]:
         user_prompt = VIDEO_GEN_USER_TEMPLATE.format(
             title=title,
             project_id=str(screenplay.get("project_id") or ""),
-            screenplay_json=json.dumps(screenplay, indent=2)[:80000],
-            style_bible_json=json.dumps(style_bible, indent=2)[:10000],
-        )
+            screenplay_json=compact_json(screenplay)[:80000],
+            style_bible_json=compact_json(style_bible)[:10000],
+        ) + canon_section(canon)
+        if known:
+            user_prompt += (
+                "\nThese characters already have locked prompts, so leave them out of "
+                f"character_prompts: {', '.join(item.name for item in known)}\n"
+            )
         parsed, usage = await complete_structured(
             system_prompt=VIDEO_GEN_SYSTEM_PROMPT,
             user_prompt=user_prompt,

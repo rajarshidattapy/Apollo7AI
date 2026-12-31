@@ -30,6 +30,8 @@ class ProjectCreateRequest(BaseModel):
     target_duration_seconds: int | None = Field(default=None, ge=30, le=3600)
     output_formats: list[OutputFormat] = Field(default_factory=lambda: [OutputFormat.AUDIO])
     creative_preferences: CreativePreferences = Field(default_factory=CreativePreferences)
+    # Makes this project the next episode of that project's series.
+    continues_project_id: UUID | None = None
 
 
 class ProjectUpdateRequest(BaseModel):
@@ -55,6 +57,8 @@ class ProjectResponse(BaseModel):
     output_formats: list[OutputFormat]
     creative_preferences: CreativePreferences
     current_workflow_run_id: UUID | None
+    series_id: UUID | None
+    episode_number: int | None
     created_at: datetime
     updated_at: datetime
 

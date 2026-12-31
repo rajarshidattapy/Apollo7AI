@@ -83,5 +83,13 @@ class VideoGenerator(Protocol):
     ) -> GeneratedVideo: ...
 
 
+class EngagementPredictor(Protocol):
+    def predict(self, video: bytes) -> dict[str, Any]: ...
+
+
+class FaceSwapper(Protocol):
+    def swap(self, source: bytes, target: bytes) -> bytes: ...
+
+
 class Transcriber(Protocol):
     def transcribe(self, audio_path: str) -> str: ...

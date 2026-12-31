@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import base64
+import logging
 import shutil
 import tempfile
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .media import probe_video, run_ffmpeg
+from .modal_services import engagement
 from .models import (
     AssetRecord,
     AssetVersion,
+    CriticIssue,
     CriticReport,
     JobState,
     JobStatus,
@@ -29,6 +33,8 @@ from .planning import (
 )
 from .ports import (
     CharacterGateway,
+    EngagementPredictor,
+    FaceSwapper,
     ImageGenerator,
     JobRunner,
     Planner,
@@ -45,6 +51,8 @@ from .storage import (
 )
 from .workflow import VideoWorkflowService, stable_seed
 
+LOGGER = logging.getLogger("orpheus_video.workers")
+
 
 class VideoWorkers:
     """Deep worker boundary for planning, media generation, critique, and assembly."""
@@ -60,6 +68,8 @@ class VideoWorkers:
         videos: VideoGenerator,
         transcriber: Transcriber | None,
         jobs: JobRunner,
+        tribe: EngagementPredictor | None = None,
+        faces: FaceSwapper | None = None,
     ):
         self.workflow = workflow
         self.store = store
@@ -69,6 +79,8 @@ class VideoWorkers:
         self.videos = videos
         self.transcriber = transcriber
         self.jobs = jobs
+        self.tribe = tribe
+        self.faces = faces
 
     @staticmethod
     def _structured_value(
@@ -123,12 +135,20 @@ class VideoWorkers:
         scene_id: str,
         shot_id: str,
         operation: str,
+        face: bytes | None = None,
     ) -> tuple[Any, ProviderEvent]:
         started_at = utc_now_iso()
         generated = self.images.generate(
             prompt=prompt,
             references=references,
         )
+        if face is not None and self.faces is not None:
+            try:
+                generated = replace(
+                    generated, value=self.faces.swap(face, generated.value)
+                )
+            except Exception as error:  # noqa: BLE001 - the frame is usable as it is
+                LOGGER.warning("Face lock skipped for %s: %s", shot_id, error)
         return generated, self._event(
             provider="elevenlabs",
             operation=operation,
@@ -213,6 +233,33 @@ class VideoWorkers:
             binding = binding_by_id[dependency.character_id]
             references[binding.name] = value
         return references
+
+    @staticmethod
+    def _face_reference(
+        state: JobState, paths: Any, characters_present: list[str]
+    ) -> bytes | None:
+        """The approved face for a shot, or None unless it shows one character.
+
+        FaceFusion cannot tell characters apart, so a shared shot is left alone.
+        """
+        if len(characters_present) != 1:
+            return None
+        names = {
+            binding.character_id: binding.name for binding in state.character_bindings
+        }
+        for dependency in state.character_dependencies:
+            if (
+                names.get(dependency.character_id) == characters_present[0]
+                and dependency.normalized_sha256
+            ):
+                # _character_references has already verified and cached this file.
+                return (
+                    paths.root
+                    / "characters"
+                    / dependency.character_id
+                    / f"{dependency.normalized_sha256}.normalized.png"
+                ).read_bytes()
+        return None
 
     @staticmethod
     def _embedded_references(
@@ -358,6 +405,9 @@ class VideoWorkers:
                     scene_id=scene.scene_id,
                     shot_id=first_shot.shot_id,
                     operation="generate_start_frame",
+                    face=self._face_reference(
+                        state, paths, first_shot.characters_present
+                    ),
                 )
                 provider_events.append(start_event)
                 generated_assets[start_id] = self._store_image(
@@ -413,6 +463,9 @@ class VideoWorkers:
                         scene_id=scene.scene_id,
                         shot_id=shot.shot_id,
                         operation="generate_end_frame",
+                        face=self._face_reference(
+                            state, paths, shot.characters_present
+                        ),
                     )
                     provider_events.append(generated_event)
                     shared = [f"{shot.shot_id}:end"]
@@ -533,6 +586,7 @@ class VideoWorkers:
             scene_id=scene_id,
             shot_id=shot.shot_id,
             operation="revise_boundary_frame",
+            face=self._face_reference(state, paths, shot.characters_present),
         )
         version = int(request["next_version"])
         path = paths.asset_version(scene_id, asset_id, version, ".png")
@@ -719,6 +773,7 @@ class VideoWorkers:
                 character_references=character_refs,
                 attempt=attempt_number,
                 event_sink=attempt_events,
+                final_attempt=creative_index == max_creative_attempts - 1,
             )
             atomic_write_json(
                 attempt_root / "critic.json", report.model_dump(mode="json")
@@ -931,6 +986,7 @@ class VideoWorkers:
         character_references: dict[str, bytes],
         attempt: int,
         event_sink: list[ProviderEvent],
+        final_attempt: bool,
     ) -> CriticReport:
         if self.planner is None:
             raise RuntimeError("A critic provider is required")
@@ -960,12 +1016,14 @@ class VideoWorkers:
                     ]
                 )
                 transcript = self.transcriber.transcribe(audio)
+        predicted = self._predict_engagement(candidate)
         payload = {
             "project_id": state.project_id,
             "scene": scene_plan.model_dump(mode="json"),
             "attempt": attempt,
             "video_probe": probe_video(candidate),
             "transcript": transcript,
+            "engagement": predicted,
             "expected_dialogue": scene_plan.dialogue,
             "character_names": sorted(character_references),
             "anchor_data_urls": [
@@ -995,23 +1053,55 @@ class VideoWorkers:
         raw.setdefault("model", getattr(self.planner, "planner_model", "critic"))
         raw.setdefault("created_at", utc_now_iso())
         report = CriticReport.model_validate(raw)
+        report.engagement = predicted
         report.passed = self._passes(report)
+        weak_moments = predicted["weak_moments"] if predicted else []
+        if weak_moments:
+            correction = (
+                f"{' '.join(weak_moments)} Strengthen that moment with one clear, "
+                "readable action. Keep identity and continuity unchanged."
+            )
+            report.issues.append(
+                CriticIssue(
+                    code="weak_engagement",
+                    severity="warning",
+                    timestamp_seconds=predicted["weakest_second"],
+                    message=" ".join(weak_moments),
+                    correction=correction,
+                )
+            )
+            report.retry_prompt = "\n".join(
+                filter(None, [report.retry_prompt, correction])
+            )
+            # TRIBE is uncalibrated: it can ask for one retry, but not block a scene.
+            if not final_attempt:
+                report.passed = False
         return report
+
+    def _predict_engagement(self, candidate: Path) -> dict[str, Any] | None:
+        if self.tribe is None:
+            return None
+        try:
+            return engagement(self.tribe.predict(candidate.read_bytes()))
+        except Exception as error:  # noqa: BLE001 - the LLM review still counts
+            LOGGER.warning("TRIBE review skipped: %s", error)
+            return None
 
     @staticmethod
     def _passes(report: CriticReport) -> bool:
-        return (
-            not any(issue.severity == "critical" for issue in report.issues)
-            and report.identity_score >= 0.85
-            and report.anchor_score >= 0.85
-            and report.continuity_score >= 0.80
-            and report.action_score >= 0.75
-            and report.camera_score >= 0.75
-            and (
-                report.dialogue_score is None or report.dialogue_score >= 0.80
-            )
-            and report.overall_score >= 0.80
+        minimums = (
+            (report.identity_score, 0.85),
+            (report.anchor_score, 0.85),
+            (report.continuity_score, 0.80),
+            (report.action_score, 0.75),
+            (report.camera_score, 0.75),
+            (report.dialogue_score, 0.80),
+            (report.overall_score, 0.80),
         )
+        # An empty score was not reviewed, so it cannot fail the scene.
+        return not any(
+            issue.severity == "critical" for issue in report.issues
+        ) and all(score is None or score >= minimum for score, minimum in minimums)
 
     @staticmethod
     def _data_url(value: bytes, mime_type: str) -> str:

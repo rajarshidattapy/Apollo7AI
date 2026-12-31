@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import shutil
 import subprocess
@@ -23,14 +24,21 @@ from app.domain.production import (
     VisualBible,
 )
 from app.integrations.media_service.cinematic_providers import VIDEO_PROVIDER_ID
+from app.integrations.media_service.cinematic_render import local_cinematic_renderer
+from app.integrations.media_service.clip_critic import can_review, review_clip
 from app.integrations.media_service.elevenlabs_flows import (
     VIDEO_POLL_SECONDS,
+    ElevenLabsError,
     ElevenLabsFlows,
     video_durations,
     video_request,
 )
 
+logger = logging.getLogger("orpheus.cinematic_video")
+
 MASTER_ASSET_ID = "elevenlabs-master"
+# The first generation, plus one automatic retry when the critics reject it.
+MAX_CLIP_ATTEMPTS = 2
 
 
 def partition_provider_duration(
@@ -312,6 +320,8 @@ class CinematicVideoServiceClient:
         self.settings = runtime
         self.transport = transport
         self.flows_transport = flows_transport
+        # Reviews outlast one sync, so they run in the background between polls.
+        self._reviews: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
     def _flows(self) -> ElevenLabsFlows:
         return ElevenLabsFlows(
@@ -333,11 +343,13 @@ class CinematicVideoServiceClient:
         package: VideoServicePackage,
         *,
         idempotency_key: str,
+        keyframes: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        """Submit a job. ``keyframes`` maps shot IDs to stored first frames."""
         if not package.ready:
             raise ValueError("; ".join(package.blockers))
         if self.settings.cinematic_media_mode == "elevenlabs":
-            return await self._create_elevenlabs_job(package)
+            return await self._create_elevenlabs_job(package, keyframes or {})
         async with httpx.AsyncClient(
             base_url=self.settings.media_service_base_url,
             timeout=self.settings.media_job_timeout_seconds,
@@ -354,6 +366,7 @@ class CinematicVideoServiceClient:
     async def _create_elevenlabs_job(
         self,
         package: VideoServicePackage,
+        keyframes: dict[str, str],
     ) -> dict[str, Any]:
         flows = self._flows()
         scenes = package.request.get("project", {}).get("scene_prompts") or []
@@ -370,24 +383,23 @@ class CinematicVideoServiceClient:
                         f"{len(segments)} of one continuous shot. Show only this "
                         "part of the action."
                     )
-                body = video_request(
-                    model=self.settings.elevenlabs_video_model,
-                    prompt=prompt,
-                    duration_seconds=seconds,
-                    negative_prompt=str(scene.get("negative_prompt") or ""),
-                    resolution=self.settings.elevenlabs_video_resolution,
-                )
-                video_id = await asyncio.to_thread(flows.create, "video", body)
                 videos.append(
-                    {
-                        "video_id": video_id,
-                        "scene_id": scene_id,
-                        "sequence_number": int(scene.get("sequence_number") or 0),
-                        "segment_index": segment_index,
-                        "seconds": seconds,
-                        "status": "pending",
-                        "polled_at": time.time(),
-                    }
+                    await self._start_clip(
+                        flows,
+                        {
+                            "scene_id": scene_id,
+                            "sequence_number": int(scene.get("sequence_number") or 0),
+                            "segment_index": segment_index,
+                            "seconds": seconds,
+                            "prompt": prompt,
+                            "negative_prompt": str(scene.get("negative_prompt") or ""),
+                            # Later segments continue the action, so only the first
+                            # one starts from the keyframe.
+                            "keyframe": (
+                                keyframes.get(scene_id) if segment_index == 1 else None
+                            ),
+                        },
+                    )
                 )
         return {
             "job_id": f"elevenlabs-{uuid4()}",
@@ -395,6 +407,115 @@ class CinematicVideoServiceClient:
             "status_url": None,
             "provider_videos": videos,
         }
+
+    async def _start_clip(
+        self,
+        flows: ElevenLabsFlows,
+        clip: dict[str, Any],
+        *,
+        correction: str = "",
+    ) -> dict[str, Any]:
+        prompt = clip["prompt"]
+        if correction:
+            prompt = f"{prompt}\n\nCORRECTION FROM REVIEW\n{correction}"
+        keyframe = self._keyframe(clip)
+        body = video_request(
+            model=self.settings.elevenlabs_video_model,
+            prompt=prompt,
+            duration_seconds=clip["seconds"],
+            negative_prompt=clip["negative_prompt"],
+            resolution=self.settings.elevenlabs_video_resolution,
+            start_frame=(keyframe, "image/png") if keyframe else None,
+        )
+        video_id = await asyncio.to_thread(flows.create, "video", body)
+        return {
+            **clip,
+            "video_id": video_id,
+            "status": "pending",
+            "polled_at": time.time(),
+        }
+
+    @staticmethod
+    def _keyframe(clip: dict[str, Any]) -> bytes | None:
+        if not clip.get("keyframe"):
+            return None
+        return local_cinematic_renderer.resolve_asset(clip["keyframe"]).read_bytes()
+
+    async def _review_scene(
+        self, flows: ElevenLabsFlows, clips: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        contents = [await self._download_clip(flows, item) for item in clips]
+        return await review_clip(
+            contents[0]
+            if len(contents) == 1
+            else await self._concatenate_mp4(contents),
+            prompt=clips[0]["prompt"],
+            keyframe=self._keyframe(clips[0]),
+            settings=self.settings,
+        )
+
+    async def _apply_reviews(
+        self, flows: ElevenLabsFlows, job_id: str, videos: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Review finished scenes, and regenerate a rejected scene once.
+
+        Returns the clips and whether any review is still running. ``reviews`` on a
+        clip holds one report per attempt; ``previous`` holds the clips it replaced.
+        """
+        result: list[dict[str, Any]] = []
+        reviewing = False
+        for scene_id in dict.fromkeys(item["scene_id"] for item in videos):
+            clips = [item for item in videos if item["scene_id"] == scene_id]
+            previous = clips[0].get("previous")
+            if previous and any(item["status"] == "failed" for item in clips):
+                # The retry failed, but the first version is still usable.
+                clips = previous
+            attempt = int(clips[0].get("attempt") or 1)
+            reviews = clips[0].get("reviews") or []
+            if (
+                len(reviews) >= attempt
+                or any(item["status"] != "completed" for item in clips)
+                # Jobs submitted before reviews existed have no stored prompt.
+                or "prompt" not in clips[0]
+            ):
+                result.extend(clips)
+                continue
+            key = f"{job_id}:{scene_id}:{attempt}"
+            task = self._reviews.get(key)
+            if task is None:
+                task = asyncio.create_task(self._review_scene(flows, clips))
+                self._reviews[key] = task
+            if not task.done():
+                reviewing = True
+                result.extend(clips)
+                continue
+            del self._reviews[key]
+            try:
+                report = task.result()
+            except Exception as error:  # noqa: BLE001 - never lose a paid clip
+                logger.warning("Clip review skipped for %s: %s", scene_id, error)
+                report = {"passed": True, "review_error": type(error).__name__}
+            clips = [{**item, "reviews": [*reviews, report]} for item in clips]
+            if not report["passed"] and attempt < MAX_CLIP_ATTEMPTS:
+                try:
+                    retried = []
+                    for item in clips:
+                        retried.append(
+                            await self._start_clip(
+                                flows,
+                                {
+                                    **item,
+                                    "attempt": attempt + 1,
+                                    "previous": clips,
+                                },
+                                correction=str(report.get("retry_prompt") or ""),
+                            )
+                        )
+                    clips = retried
+                except (ElevenLabsError, OSError, ValueError) as error:
+                    logger.warning("Clip retry skipped for %s: %s", scene_id, error)
+            result.extend(clips)
+        return result, reviewing
 
     async def status(
         self,
@@ -448,6 +569,9 @@ class CinematicVideoServiceClient:
                     ),
                 }
             )
+        reviewing = False
+        if can_review(self.settings):
+            snapshots, reviewing = await self._apply_reviews(flows, job_id, snapshots)
         failed = next(
             (item for item in snapshots if item["status"] == "failed"),
             None,
@@ -460,7 +584,8 @@ class CinematicVideoServiceClient:
                 or {"message": f"ElevenLabs video {failed['video_id']} failed."},
                 "provider_videos": snapshots,
             }
-        complete = all(item["status"] == "completed" for item in snapshots)
+        generated = all(item["status"] == "completed" for item in snapshots)
+        complete = generated and not reviewing
         scenes: list[dict[str, Any]] = []
         for scene_id in dict.fromkeys(item["scene_id"] for item in snapshots):
             scene_videos = [item for item in snapshots if item["scene_id"] == scene_id]
@@ -472,19 +597,23 @@ class CinematicVideoServiceClient:
                     "completed_video_asset_id": scene_videos[0]["video_id"]
                     if complete
                     else None,
-                    "critic_report": {
-                        "identity_score": 8.0,
-                        "continuity_score": 8.0,
-                        "action_score": 8.0,
-                        "camera_score": 8.0,
-                        "dialogue_score": 8.0,
-                        "overall_score": 8.0,
-                    },
+                    "video_attempts": [
+                        {"attempt": index, "critic": report}
+                        for index, report in enumerate(
+                            scene_videos[0].get("reviews") or [], start=1
+                        )
+                    ],
                 }
             )
         return {
             "job_id": job_id,
-            "status": "completed" if complete else "generating_videos",
+            "status": (
+                "completed"
+                if complete
+                else "critic_evaluating"
+                if generated
+                else "generating_videos"
+            ),
             "state_version": 1,
             "scenes": scenes,
             "assets": {
@@ -689,16 +818,20 @@ class CinematicVideoServiceClient:
         flows = self._flows()
         clips: list[bytes] = []
         for item in selected:
-            # Signed URLs expire, so fetch a fresh one for each download.
-            state = await asyncio.to_thread(flows.get, "video", item["video_id"])
-            if state.get("status") != "completed":
-                raise ValueError(f"Video {item['video_id']} is not ready.")
-            content, _ = await asyncio.to_thread(flows.download, state)
-            clips.append(content)
+            clips.append(await self._download_clip(flows, item))
         if len(clips) == 1:
             return clips[0], "video/mp4"
         content = await self._concatenate_mp4(clips)
         return content, "video/mp4"
+
+    @staticmethod
+    async def _download_clip(flows: ElevenLabsFlows, clip: dict[str, Any]) -> bytes:
+        # Signed URLs expire, so fetch a fresh one for each download.
+        state = await asyncio.to_thread(flows.get, "video", clip["video_id"])
+        if state.get("status") != "completed":
+            raise ValueError(f"Video {clip['video_id']} is not ready.")
+        content, _ = await asyncio.to_thread(flows.download, state)
+        return content
 
     @staticmethod
     async def _concatenate_mp4(clips: list[bytes]) -> bytes:

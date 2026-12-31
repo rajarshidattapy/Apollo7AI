@@ -54,6 +54,30 @@ resources:
             scope: ${var.elevenlabs_secret_scope_name}
             key: elevenlabs_api_key
             permission: READ
+        - name: tribe-url
+          description: Hosted TRIBE v2 engagement critic.
+          secret:
+            scope: ${resources.secret_scopes.video_secrets.name}
+            key: tribe_url
+            permission: READ
+        - name: tribe-token
+          description: Token for the TRIBE v2 critic.
+          secret:
+            scope: ${resources.secret_scopes.video_secrets.name}
+            key: tribe_token
+            permission: READ
+        - name: facefusion-url
+          description: Hosted FaceFusion face lock.
+          secret:
+            scope: ${resources.secret_scopes.video_secrets.name}
+            key: facefusion_url
+            permission: READ
+        - name: facefusion-token
+          description: Token for FaceFusion.
+          secret:
+            scope: ${resources.secret_scopes.video_secrets.name}
+            key: facefusion_token
+            permission: READ
         - name: worker-proxy-token
           description: Shared token restricting private provider proxy calls.
           secret:

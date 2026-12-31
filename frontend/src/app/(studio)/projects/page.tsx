@@ -17,6 +17,7 @@ import {
   StudioSelect,
   StudioTextarea,
 } from "@/components/studio/StudioControls";
+import { SeriesMemory } from "@/components/production/SeriesMemory";
 import { useSessionProduction } from "@/lib/mock/use-session-production";
 import {
   genomeLabel,
@@ -70,6 +71,7 @@ const PACING_OPTIONS = ["slow", "moderate", "fast"] as const;
 
 type CreateFormState = {
   title: string;
+  continues_project_id: string;
   source_language: string;
   target_languages: string;
   genre: string;
@@ -85,6 +87,7 @@ type CreateFormState = {
 
 const EMPTY_CREATE_FORM: CreateFormState = {
   title: "",
+  continues_project_id: "",
   source_language: "en",
   target_languages: "en",
   genre: "drama",
@@ -120,6 +123,7 @@ function formToCreateBody(form: CreateFormState): ProjectCreateBody {
 
   return {
     title: form.title.trim(),
+    continues_project_id: form.continues_project_id || undefined,
     source_language: form.source_language || "en",
     target_languages: targetLanguages.length ? targetLanguages : ["en"],
     genre: form.genre || undefined,
@@ -333,6 +337,7 @@ export default function ProjectsPage() {
         {mode === "create" ? (
           <CreatePane
             form={createForm}
+            previous={projects}
             setForm={setCreateForm}
             loading={loading}
             phase={phase}
@@ -410,6 +415,7 @@ function IntakeSteps({ current }: { current: "create" | "story" }) {
 
 function CreatePane({
   form,
+  previous,
   setForm,
   loading,
   phase,
@@ -418,6 +424,7 @@ function CreatePane({
   onSubmit,
 }: {
   form: CreateFormState;
+  previous: MockProduction[];
   setForm: Dispatch<SetStateAction<CreateFormState>>;
   loading: boolean;
   phase: IntakePhase;
@@ -425,6 +432,8 @@ function CreatePane({
   signedIn: boolean;
   onSubmit: (e: FormEvent) => void;
 }) {
+  const episodes = previous.filter((p) => p.backendProjectId);
+
   function patch<K extends keyof CreateFormState>(
     key: K,
     value: CreateFormState[K],
@@ -484,6 +493,25 @@ function CreatePane({
               autoFocus
             />
           </div>
+
+          {episodes.length ? (
+            <div>
+              <StudioLabel htmlFor="continues">Continues from</StudioLabel>
+              <StudioSelect
+                id="continues"
+                value={form.continues_project_id}
+                onChange={(e) => patch("continues_project_id", e.target.value)}
+                disabled={loading}
+              >
+                <option value="">New story</option>
+                {episodes.map((p) => (
+                  <option key={p.id} value={p.backendProjectId ?? ""}>
+                    {p.title}
+                  </option>
+                ))}
+              </StudioSelect>
+            </div>
+          ) : null}
 
           <div className="grid gap-5 sm:grid-cols-2">
             <div>
@@ -840,6 +868,10 @@ function OverviewPane({
             {storySynopsis(project, 320)}
           </p>
         </div>
+
+        {project.backendProjectId ? (
+          <SeriesMemory projectId={project.backendProjectId} />
+        ) : null}
 
         <div className="mt-14">
           <p className="font-arena-sans text-[11px] uppercase tracking-[0.2em] text-arena-sun">

@@ -1,393 +1,454 @@
-"""
-knowledge_graph.py — Apollo7 Continuity Knowledge Graph
+"""Continuity knowledge graph: what earlier episodes established.
 
-Purpose
--------
-Conserve narrative continuity (characters, locations, props, relationships,
-facts) across a long-running production — e.g. 300+ episodes of a series —
-so downstream agents (Screenplay, Director, AI Critic) can check "is this
-consistent with everything established so far" instead of re-deriving it
-from raw scripts each time.
+Purpose: long series. Instead of resending old scripts to the LLM, each episode's
+approved objects are recorded as facts, and later episodes get only the facts that
+matter to their story, within a token budget.
 
-Model
------
-Every fact is a temporal interval on an (entity, predicate) pair:
-    Mira Kade . location = "The Lighthouse"   valid_from=2, valid_until=3
+This module is the pure logic: reading facts out of approved objects, and compiling
+them into a short prompt section. No LLM is used for either, so the graph itself
+costs no tokens. Storage is in ``app.services.knowledge_graph_service``.
 
-Predicates in MUTABLE_PREDICATES (location, status, mood, ...) are expected
-to change episode to episode — asserting a new value just closes the old
-interval and opens a new one. Anything else is treated as a "hard" fact
-(e.g. a prop's origin, a character's true name) — asserting a different
-value for it raises a conflict for the Director/Editor to resolve, mirroring
-the AI Critic gate in the production workflow, instead of silently
-overwriting continuity.
-
-Storage: a single SQLite file (default continuity.db). No external
-dependencies — stdlib only — so it scales to hundreds of episodes without
-standing up a separate database service.
-
-CLI
----
-    python knowledge_graph.py --seed-demo --show-conflicts \
-        --export continuity_snapshot.json
-
-The exported JSON is what apollo7_knowledge_graph.html reads (either via
-the file picker, or you can point a static file server at the export path).
+A fact is one observed value of an (entity, predicate) pair in an episode. The value
+at episode N is the latest one observed before it. Changing a predicate in
+``HARD_PREDICATES`` is a continuity conflict to resolve; others may change freely.
 """
 
-import sqlite3
+from __future__ import annotations
+
 import json
-import argparse
-from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any, Callable
+import math
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
 
-# Predicates expected to change over the life of a series. Anything else
-# asserted with a different value is treated as a continuity conflict
-# rather than a silent update.
-MUTABLE_PREDICATES = {
-    "location", "status", "mood", "possession", "role", "allegiance",
-    "appearance_note", "occupation", "relationship_status", "condition",
+from app.domain.production import (
+    CharacterSpec,
+    CinematicScript,
+    LocationSpec,
+    PropSpec,
+    VisualBible,
+)
+from app.domain.video_gen_prompt import CharacterVideoPrompt
+
+HARD_PREDICATES = {
+    "identity_description",
+    "immutable_traits",
+    "geography",
+    "landmarks",
+    "materials",
+}
+# Asset links and job state belong to one project, not to the story.
+_PROJECT_FIELDS = {
+    "entity_id",
+    "name",
+    "reference_status",
+    "provider_job_id",
+    "preview_url",
+    "character_sheet_url",
+    "angle_grid_url",
+    "map_url",
+    "sheet_url",
+}
+SPEC_MODELS = {"character": CharacterSpec, "location": LocationSpec, "prop": PropSpec}
+VISUAL_BIBLE_KEY = "visual_bible"
+
+# Predicates shown to the LLM, with short labels.
+_LABELS = {
+    "narrative_role": "role",
+    "story_function": "role",
+    "identity_description": "looks",
+    "immutable_traits": "fixed",
+    "wardrobe_states": "wardrobe",
+    "geography": "layout",
+    "landmarks": "landmarks",
+    "lighting_states": "lighting",
+    "materials": "materials",
+    "continuity_states": "condition",
+    "last_seen": "last seen",
 }
 
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+@dataclass
+class Observation:
+    """One entity as an episode established it."""
+
+    type: str  # character | location | prop | style | episode
+    key: str
+    name: str
+    facts: dict[str, Any] = field(default_factory=dict)
 
 
-class KnowledgeGraph:
-    def __init__(self, db_path: str = "continuity.db"):
-        self.db_path = db_path
-        self.conn = sqlite3.connect(db_path)
-        self.conn.row_factory = sqlite3.Row
-        self._init_schema()
+@dataclass
+class Observations:
+    entities: list[Observation] = field(default_factory=list)
+    # Pairs of entity keys that share a scene.
+    links: set[tuple[str, str]] = field(default_factory=set)
 
-    def _init_schema(self):
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS episodes (
-                id INTEGER PRIMARY KEY,
-                number INTEGER UNIQUE NOT NULL,
-                title TEXT,
-                status TEXT DEFAULT 'queued',
-                created_at TEXT
-            );
 
-            CREATE TABLE IF NOT EXISTS entities (
-                id INTEGER PRIMARY KEY,
-                type TEXT NOT NULL,               -- character | location | prop | faction
-                name TEXT NOT NULL UNIQUE,
-                first_episode INTEGER,
-                created_at TEXT
-            );
+@dataclass
+class EntityState:
+    """An entity as it stands before the current episode."""
 
-            CREATE TABLE IF NOT EXISTS facts (
-                id INTEGER PRIMARY KEY,
-                entity_id INTEGER NOT NULL,
-                predicate TEXT NOT NULL,
-                value TEXT NOT NULL,
-                episode INTEGER NOT NULL,
-                valid_from_episode INTEGER NOT NULL,
-                valid_until_episode INTEGER,      -- NULL = still current
-                confidence REAL DEFAULT 1.0,
-                source_stage TEXT,                -- e.g. 'screenplay', 'director'
-                created_at TEXT,
-                FOREIGN KEY (entity_id) REFERENCES entities(id)
-            );
+    type: str
+    key: str
+    name: str
+    facts: dict[str, Any]
+    last_episode: int
+    # predicate -> "ep 1: old value -> ep 3: new value"
+    conflicts: dict[str, str] = field(default_factory=dict)
 
-            CREATE TABLE IF NOT EXISTS relationships (
-                id INTEGER PRIMARY KEY,
-                source_entity_id INTEGER NOT NULL,
-                target_entity_id INTEGER NOT NULL,
-                relation_type TEXT NOT NULL,
-                episode INTEGER NOT NULL,
-                valid_from_episode INTEGER NOT NULL,
-                valid_until_episode INTEGER,
-                created_at TEXT,
-                FOREIGN KEY (source_entity_id) REFERENCES entities(id),
-                FOREIGN KEY (target_entity_id) REFERENCES entities(id)
-            );
 
-            CREATE TABLE IF NOT EXISTS conflicts (
-                id INTEGER PRIMARY KEY,
-                entity_id INTEGER NOT NULL,
-                predicate TEXT,
-                old_fact_id INTEGER,
-                new_fact_id INTEGER,
-                episode_detected INTEGER,
-                severity TEXT,                    -- 'hard' | 'soft'
-                description TEXT,
-                resolved INTEGER DEFAULT 0,
-                created_at TEXT,
-                FOREIGN KEY (entity_id) REFERENCES entities(id)
-            );
-            """
-        )
-        self.conn.commit()
+@dataclass
+class Canon:
+    """The part of the graph that one LLM call needs."""
 
-    # ---------------------------------------------------------- episodes --
-    def add_episode(self, number: int, title: str = "", status: str = "queued") -> int:
-        cur = self.conn.cursor()
-        cur.execute(
-            "INSERT INTO episodes (number, title, status, created_at) VALUES (?,?,?,?) "
-            "ON CONFLICT(number) DO UPDATE SET title=excluded.title, status=excluded.status",
-            (number, title, status, now_iso()),
-        )
-        self.conn.commit()
-        cur.execute("SELECT id FROM episodes WHERE number=?", (number,))
-        return cur.fetchone()["id"]
+    text: str = ""
+    tokens: int = 0
+    # Entities listed in ``text``, by key.
+    entities: dict[str, EntityState] = field(default_factory=dict)
+    # Every key used in the series, so that new entities get different ones.
+    keys: set[str] = field(default_factory=set)
+    visual_bible: VisualBible | None = None
 
-    # ----------------------------------------------------------- entities --
-    def get_or_create_entity(self, name: str, type_: str, first_episode: int = 1) -> int:
-        cur = self.conn.cursor()
-        cur.execute("SELECT id FROM entities WHERE name=?", (name,))
-        row = cur.fetchone()
-        if row:
-            return row["id"]
-        cur.execute(
-            "INSERT INTO entities (type, name, first_episode, created_at) VALUES (?,?,?,?)",
-            (type_, name, first_episode, now_iso()),
-        )
-        self.conn.commit()
-        return cur.lastrowid
-
-    # -------------------------------------------------------------- facts --
-    def assert_fact(self, entity_name: str, predicate: str, value: str, episode: int,
-                     type_: str = "character", source_stage: str = "screenplay",
-                     confidence: float = 1.0) -> Dict[str, Any]:
-        """
-        Record entity_name.predicate = value as of `episode`.
-        Closes any prior open interval for the same (entity, predicate).
-        If predicate is NOT in MUTABLE_PREDICATES and the value actually
-        changed, also raises a conflict — the fact is still recorded (it's
-        what the script says), but flagged for review.
-        """
-        entity_id = self.get_or_create_entity(entity_name, type_, first_episode=episode)
-        cur = self.conn.cursor()
-        cur.execute(
-            "SELECT * FROM facts WHERE entity_id=? AND predicate=? AND valid_until_episode IS NULL "
-            "ORDER BY valid_from_episode DESC LIMIT 1",
-            (entity_id, predicate),
-        )
-        prior = cur.fetchone()
-
-        conflict_id = None
-        if prior and prior["value"] != value:
-            if predicate not in MUTABLE_PREDICATES:
-                cur.execute(
-                    "INSERT INTO conflicts (entity_id, predicate, old_fact_id, new_fact_id, "
-                    "episode_detected, severity, description, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                    (entity_id, predicate, prior["id"], None, episode, "hard",
-                     f"{entity_name}.{predicate} changed from '{prior['value']}' to '{value}' "
-                     f"between episode {prior['valid_from_episode']} and {episode} "
-                     f"(immutable predicate — needs Director review)",
-                     now_iso()),
+    def specs(self) -> dict[str, CharacterSpec | LocationSpec | PropSpec]:
+        """Listed entities complete enough to be reused without redescribing them."""
+        specs = {}
+        for key, entity in self.entities.items():
+            model = SPEC_MODELS.get(entity.type)
+            if model is None:
+                continue
+            try:
+                specs[key] = model.model_validate(
+                    {**entity.facts, "entity_id": key, "name": entity.name}
                 )
-                conflict_id = cur.lastrowid
-            cur.execute("UPDATE facts SET valid_until_episode=? WHERE id=?", (episode, prior["id"]))
+            except ValueError:
+                continue  # Recorded by the audio pipeline, which has fewer details.
+        return specs
 
-        cur.execute(
-            "INSERT INTO facts (entity_id, predicate, value, episode, valid_from_episode, "
-            "valid_until_episode, confidence, source_stage, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (entity_id, predicate, value, episode, episode, None, confidence, source_stage, now_iso()),
+
+def estimate_tokens(text: str) -> int:
+    """Provider-independent estimate. Counts bytes so Indic scripts are not undercounted."""
+    return math.ceil(len(text.encode("utf-8")) / 3.5)
+
+
+def entity_key(prefix: str, name: str) -> str:
+    slug = re.sub(r"[\W_]+", "_", name.lower()).strip("_")
+    return f"{prefix}_{slug[:80] or 'unnamed'}"
+
+
+def normalize_name(name: str) -> str:
+    return re.sub(r"^the\s+", "", " ".join(name.casefold().split()))
+
+
+def _episode(title: str, **facts: Any) -> Observation:
+    return Observation(
+        "episode", "episode", title, {k: v for k, v in facts.items() if v}
+    )
+
+
+# --- Reading facts out of approved objects ---------------------------------
+
+
+def observe_cinematic(
+    script: CinematicScript,
+    specs: Iterable[CharacterSpec | LocationSpec | PropSpec],
+    visual_bible: VisualBible | None,
+) -> Observations:
+    types = {model: name for name, model in SPEC_MODELS.items()}
+    result = Observations()
+    keys: dict[str, str] = {}
+    for spec in specs:
+        facts = spec.model_dump(mode="json", exclude=_PROJECT_FIELDS)
+        result.entities.append(
+            Observation(types[type(spec)], spec.entity_id, spec.name, facts)
         )
-        fact_id = cur.lastrowid
-        if conflict_id:
-            cur.execute("UPDATE conflicts SET new_fact_id=? WHERE id=?", (fact_id, conflict_id))
-        self.conn.commit()
-        return {"fact_id": fact_id, "conflict": conflict_id is not None, "conflict_id": conflict_id}
+        keys[normalize_name(spec.name)] = spec.entity_id
+    by_key = {item.key: item for item in result.entities}
 
-    # ------------------------------------------------------- relationships --
-    def assert_relationship(self, source_name: str, target_name: str, relation_type: str,
-                             episode: int, source_type: str = "character",
-                             target_type: str = "character") -> int:
-        sid = self.get_or_create_entity(source_name, source_type, episode)
-        tid = self.get_or_create_entity(target_name, target_type, episode)
-        cur = self.conn.cursor()
-        cur.execute(
-            "INSERT INTO relationships (source_entity_id, target_entity_id, relation_type, "
-            "episode, valid_from_episode, valid_until_episode, created_at) VALUES (?,?,?,?,?,?,?)",
-            (sid, tid, relation_type, episode, episode, None, now_iso()),
+    for beat in script.beats:
+        names = [*beat.character_names, beat.location_name or "", *beat.prop_names]
+        present = {keys[n] for n in map(normalize_name, names) if n in keys}
+        for key in present:
+            if by_key[key].type == "character":
+                by_key[key].facts["last_seen"] = {
+                    "location": beat.location_name,
+                    "state": beat.emotional_state,
+                    "action": beat.action,
+                }
+        result.links |= {(a, b) for a in present for b in present if a < b}
+
+    last = script.beats[-1]
+    result.entities.append(
+        _episode(
+            script.title,
+            logline=script.logline,
+            ending=f"{last.action} ({last.emotional_state})",
+            continuity_facts=script.continuity_facts,
         )
-        self.conn.commit()
-        return cur.lastrowid
-
-    # -------------------------------------------------------------- reads --
-    def get_entity_state(self, entity_name: str, at_episode: int) -> Dict[str, str]:
-        cur = self.conn.cursor()
-        cur.execute("SELECT id FROM entities WHERE name=?", (entity_name,))
-        row = cur.fetchone()
-        if not row:
-            return {}
-        cur.execute(
-            "SELECT predicate, value FROM facts WHERE entity_id=? AND valid_from_episode<=? "
-            "AND (valid_until_episode IS NULL OR valid_until_episode>?) "
-            "ORDER BY valid_from_episode ASC",
-            (row["id"], at_episode, at_episode),
+    )
+    if visual_bible:
+        result.entities.append(
+            Observation(
+                "style",
+                VISUAL_BIBLE_KEY,
+                "Visual bible",
+                visual_bible.model_dump(mode="json"),
+            )
         )
-        return {r["predicate"]: r["value"] for r in cur.fetchall()}
+    return result
 
-    def get_timeline(self, entity_name: str) -> List[Dict[str, Any]]:
-        cur = self.conn.cursor()
-        cur.execute("SELECT id FROM entities WHERE name=?", (entity_name,))
-        row = cur.fetchone()
-        if not row:
-            return []
-        cur.execute(
-            "SELECT predicate, value, valid_from_episode, valid_until_episode FROM facts "
-            "WHERE entity_id=? ORDER BY valid_from_episode ASC",
-            (row["id"],),
-        )
-        return [dict(r) for r in cur.fetchall()]
 
-    def detect_conflicts(self) -> List[Dict[str, Any]]:
-        cur = self.conn.cursor()
-        cur.execute(
-            "SELECT c.*, e.name as entity_name FROM conflicts c JOIN entities e ON c.entity_id=e.id "
-            "WHERE c.resolved=0 ORDER BY c.episode_detected ASC"
-        )
-        return [dict(r) for r in cur.fetchall()]
-
-    def resolve_conflict(self, conflict_id: int):
-        self.conn.execute("UPDATE conflicts SET resolved=1 WHERE id=?", (conflict_id,))
-        self.conn.commit()
-
-    # ---------------------------------------------------- ingestion hook --
-    def ingest_episode(self, episode_number: int, title: str,
-                        extractor: Optional[Callable[[int, str], List[Dict[str, Any]]]] = None,
-                        script_text: str = "") -> List[Dict[str, Any]]:
-        """
-        Pluggable ingestion point. Pass `extractor(episode_number, script_text)`
-        — e.g. an LLM call that returns a list of fact/relationship dicts —
-        to auto-populate the graph from a screenplay. Without an extractor,
-        this just registers the episode on the timeline.
-
-        Expected item shape:
-          {"kind": "fact", "entity": str, "predicate": str, "value": str,
-           "type": "character"|"location"|"prop"|"faction", "source_stage": str}
-          {"kind": "relationship", "source": str, "target": str,
-           "relation_type": str, "source_type": str, "target_type": str}
-        """
-        self.add_episode(episode_number, title, status="ingested" if extractor else "queued")
-        if not extractor:
-            return []
-        results = []
-        for item in extractor(episode_number, script_text):
-            if item["kind"] == "fact":
-                results.append(self.assert_fact(
-                    item["entity"], item["predicate"], item["value"], episode_number,
-                    type_=item.get("type", "character"),
-                    source_stage=item.get("source_stage", "screenplay"),
-                ))
-            elif item["kind"] == "relationship":
-                self.assert_relationship(
-                    item["source"], item["target"], item["relation_type"], episode_number,
-                    source_type=item.get("source_type", "character"),
-                    target_type=item.get("target_type", "character"),
-                )
-        return results
-
-    # --------------------------------------------------- export for UI --
-    def export_snapshot(self, path: str = "continuity_snapshot.json") -> str:
-        cur = self.conn.cursor()
-
-        cur.execute("SELECT * FROM episodes ORDER BY number ASC")
-        episodes = [dict(r) for r in cur.fetchall()]
-
-        cur.execute("SELECT * FROM entities ORDER BY name ASC")
-        entities = [dict(r) for r in cur.fetchall()]
-
-        cur.execute("SELECT * FROM facts ORDER BY valid_from_episode ASC")
-        facts = [dict(r) for r in cur.fetchall()]
-
-        cur.execute("SELECT * FROM relationships ORDER BY valid_from_episode ASC")
-        relationships = [dict(r) for r in cur.fetchall()]
-
-        cur.execute(
-            "SELECT c.*, e.name as entity_name FROM conflicts c JOIN entities e ON c.entity_id=e.id "
-            "ORDER BY episode_detected ASC"
-        )
-        conflicts = [dict(r) for r in cur.fetchall()]
-
-        max_ep = max([e["number"] for e in episodes], default=0)
-        for ent in entities:
-            ent["state"] = self.get_entity_state(ent["name"], max_ep)
-
-        snapshot = {
-            "generated_at": now_iso(),
-            "max_episode": max_ep,
-            "episodes": episodes,
-            "entities": entities,
-            "facts": facts,
-            "relationships": relationships,
-            "conflicts": conflicts,
+def observe_screenplay(screenplay: dict[str, Any]) -> Observations:
+    result = Observations()
+    found: dict[str, Observation] = {}
+    scenes = screenplay.get("scenes") or []
+    for scene in scenes:
+        location = (scene.get("location") or "").strip()
+        present = []
+        if location:
+            present.append(("location", "loc", location))
+        speakers = {
+            (line.get("character_name") or "").strip()
+            for line in scene.get("dialogue") or []
         }
-        with open(path, "w") as f:
-            json.dump(snapshot, f, indent=2)
-        return path
+        present += [
+            ("character", "char", name)
+            for name in speakers
+            if name and normalize_name(name) != "narrator"
+        ]
+        keys = set()
+        for type_, prefix, name in present:
+            key = entity_key(prefix, normalize_name(name))
+            item = found.setdefault(key, Observation(type_, key, name))
+            keys.add(key)
+            if type_ == "character":
+                item.facts["last_seen"] = {
+                    "location": location or None,
+                    "state": scene.get("emotional_arc"),
+                    "action": scene.get("narrative_purpose"),
+                }
+        result.links |= {(a, b) for a in keys for b in keys if a < b}
+    result.entities = list(found.values())
+    if scenes:
+        result.entities.append(
+            _episode(
+                screenplay.get("title") or "Untitled",
+                logline=(screenplay.get("analysis") or {}).get("emotional_arc_summary"),
+                ending=scenes[-1].get("narrative_purpose"),
+            )
+        )
+    return result
 
 
-# ---------------------------------------------------------------------------
-# Demo seed data — a small, temporally interesting slice of a 300-episode
-# series so the graph (and the HTML UI) have something real to render
-# without needing screenplay ingestion wired up yet.
-# ---------------------------------------------------------------------------
-
-def seed_demo(kg: KnowledgeGraph):
-    kg.add_episode(1, "Overslept", status="done")
-    kg.add_episode(2, "Frosted Glass", status="done")
-    kg.add_episode(3, "The Long Corridor", status="done")
-    kg.add_episode(4, "Salt and Static", status="done")
-    kg.add_episode(5, "What the House Knew", status="queued")
-
-    kg.assert_fact("Mira Kade", "status", "alive", 1, type_="character")
-    kg.assert_fact("Mira Kade", "location", "Coastal Precinct", 1, type_="character")
-    kg.assert_fact("Mira Kade", "role", "detective", 1, type_="character")
-    kg.assert_fact("Mira Kade", "location", "The Lighthouse", 2, type_="character")
-    kg.assert_fact("Mira Kade", "mood", "guarded", 2, type_="character")
-    kg.assert_fact("Mira Kade", "location", "Undercroft", 3, type_="character")
-    kg.assert_fact("Mira Kade", "possession", "brass key", 3, type_="character")
-
-    kg.assert_fact("Jonas Wren", "status", "alive", 1, type_="character")
-    kg.assert_fact("Jonas Wren", "occupation", "lighthouse keeper", 1, type_="character")
-    kg.assert_fact("Jonas Wren", "status", "missing", 2, type_="character")
-    kg.assert_fact("Jonas Wren", "status", "alive", 4, type_="character")
-
-    kg.assert_fact("The Lighthouse", "condition", "abandoned", 1, type_="location")
-    kg.assert_fact("The Lighthouse", "condition", "under investigation", 2, type_="location")
-
-    kg.assert_fact("Brass Key", "possession", "Mira Kade", 3, type_="prop")
-    # Deliberately contradictory "origin" (immutable predicate) to demonstrate
-    # hard-conflict detection:
-    kg.assert_fact("Brass Key", "origin", "found in Undercroft", 3, type_="prop")
-    kg.assert_fact("Brass Key", "origin", "given by Jonas Wren", 4, type_="prop")
-
-    kg.assert_relationship("Mira Kade", "Jonas Wren", "investigating", 1)
-    kg.assert_relationship("Mira Kade", "The Lighthouse", "stationed_at", 2, target_type="location")
-    kg.assert_relationship("Mira Kade", "Brass Key", "possesses", 3, target_type="prop")
+def observe_video_characters(characters: list[dict[str, Any]]) -> Observations:
+    """Looks that the video prompt agent settled on."""
+    result = Observations()
+    for item in characters:
+        facts = {
+            "narrative_role": item.get("role"),
+            "identity_description": item.get("appearance"),
+            "immutable_traits": [
+                *(item.get("immutable_traits") or []),
+                *(item.get("distinguishing_features") or []),
+            ],
+            "wardrobe_states": [item["wardrobe"]] if item.get("wardrobe") else None,
+            "prohibited_drift": item.get("prohibited_changes"),
+            "consistency_prompt": item.get("consistency_prompt"),
+        }
+        result.entities.append(
+            Observation(
+                "character",
+                entity_key("char", normalize_name(item["name"])),
+                item["name"],
+                {k: v for k, v in facts.items() if v},
+            )
+        )
+    return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Apollo7 Continuity Knowledge Graph")
-    parser.add_argument("--db", default="continuity.db", help="SQLite file path")
-    parser.add_argument("--seed-demo", action="store_true", help="Seed demo data")
-    parser.add_argument("--export", default="continuity_snapshot.json", help="Export snapshot JSON path")
-    parser.add_argument("--show-conflicts", action="store_true")
-    args = parser.parse_args()
-
-    kg = KnowledgeGraph(args.db)
-
-    if args.seed_demo:
-        seed_demo(kg)
-        print(f"Seeded demo data into {args.db}")
-
-    if args.show_conflicts:
-        for c in kg.detect_conflicts():
-            print(f"[{c['severity'].upper()}] ep{c['episode_detected']} "
-                  f"{c['entity_name']}.{c['predicate']}: {c['description']}")
-
-    path = kg.export_snapshot(args.export)
-    print(f"Snapshot exported to {path}")
+def known_video_characters(canon: Canon) -> list[CharacterVideoPrompt]:
+    """Video prompts of listed characters whose look is already settled."""
+    return [
+        CharacterVideoPrompt(
+            character_id=item.key.removeprefix("char_"),
+            name=item.name,
+            role=item.facts.get("narrative_role"),
+            appearance=item.facts["identity_description"],
+            consistency_prompt=item.facts.get("consistency_prompt")
+            or f"Same {item.name} in every shot: {item.facts['identity_description']}",
+            wardrobe=", ".join(item.facts.get("wardrobe_states") or []) or None,
+            immutable_traits=item.facts.get("immutable_traits") or [],
+            prohibited_changes=item.facts.get("prohibited_drift") or [],
+        )
+        for item in canon.entities.values()
+        if item.type == "character" and item.facts.get("identity_description")
+    ]
 
 
-if __name__ == "__main__":
-    main()
+# --- Retrieval -------------------------------------------------------------
+
+
+def _mentions(name: str, text: str) -> bool:
+    return bool(name) and bool(
+        re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text)
+    )
+
+
+def _is_mentioned(entity: EntityState, text: str) -> bool:
+    name = normalize_name(entity.name)
+    if _mentions(name, text):
+        return True
+    # Stories often use only part of a character's name.
+    return entity.type == "character" and any(
+        len(part) > 2 and _mentions(part, text) for part in name.split()
+    )
+
+
+def _show(value: Any) -> str:
+    if isinstance(value, dict):
+        return ", ".join(str(item) for item in value.values() if item)
+    if isinstance(value, list):
+        return ", ".join(map(str, value))
+    return str(value)
+
+
+def _entity_line(entity: EntityState, *, short: bool = False) -> str:
+    details = [
+        f"{label}: {_show(entity.facts[predicate])}"
+        for predicate, label in _LABELS.items()
+        if entity.facts.get(predicate)
+    ]
+    if short:
+        details = [item[:120] for item in details[:1]]
+    details += [f"UNRESOLVED {key}: {text}" for key, text in entity.conflicts.items()]
+    head = f"- [{entity.key}] {entity.name} ({entity.type}, ep {entity.last_episode})"
+    return f"{head}: {'; '.join(details)}" if details else head
+
+
+def _episode_line(entity: EntityState) -> str:
+    facts = entity.facts
+    parts = [_show(facts.get("logline") or "")]
+    if facts.get("ending"):
+        parts.append(f"Ends: {facts['ending']}")
+    if facts.get("continuity_facts"):
+        parts.append(f"Facts: {_show(facts['continuity_facts'])}")
+    return f"- Ep {entity.last_episode} \"{entity.name}\": {' '.join(filter(None, parts))}"
+
+
+def compile_canon(
+    entities: list[EntityState],
+    links: dict[tuple[str, str], list[int]],
+    text: str,
+    budget: int,
+) -> Canon:
+    """Pick what matters to ``text`` and write it out within ``budget`` tokens.
+
+    ``links`` maps pairs of entity keys to the episodes in which they shared a scene.
+    Priority: the previous episode, everything ``text`` names, earlier episodes those
+    entities were in, then the entities most connected to them.
+    """
+    canon = Canon(keys={item.key for item in entities if item.type != "episode"})
+    for item in entities:
+        if item.key == VISUAL_BIBLE_KEY:
+            try:
+                canon.visual_bible = VisualBible.model_validate(item.facts)
+            except ValueError:
+                pass
+    episodes = sorted(
+        (item for item in entities if item.type == "episode"),
+        key=lambda item: -item.last_episode,
+    )
+    world = sorted(
+        (item for item in entities if item.type in SPEC_MODELS),
+        key=lambda item: (-item.last_episode, item.key),
+    )
+    haystack = text.casefold()
+    # A story that names nobody still continues from the latest cast.
+    named = [item for item in world if _is_mentioned(item, haystack)] or [
+        item for item in world if item.last_episode == world[0].last_episode
+    ]
+    named_keys = {item.key for item in named}
+    weight: dict[str, int] = {}
+    related_episodes: set[int] = set()
+    for pair, seen in links.items():
+        if named_keys & set(pair):
+            related_episodes.update(seen)
+            for key in set(pair) - named_keys:
+                weight[key] = weight.get(key, 0) + len(seen)
+    neighbours = sorted(
+        (item for item in world if item.key in weight),
+        key=lambda item: -weight[item.key],
+    )
+
+    lines: dict[str, list[str]] = {"EPISODES": [], "ESTABLISHED": []}
+    remaining = budget - 10  # Section titles.
+
+    def add(section: str, line: str) -> bool:
+        nonlocal remaining
+        cost = estimate_tokens(line + "\n")
+        if cost > remaining:
+            return False
+        remaining -= cost
+        lines[section].append(line)
+        return True
+
+    if episodes:
+        add("EPISODES", _episode_line(episodes[0]))
+    for item in named:
+        if add("ESTABLISHED", _entity_line(item)) or add(
+            "ESTABLISHED", _entity_line(item, short=True)
+        ):
+            canon.entities[item.key] = item
+    for item in episodes[1:]:
+        if item.last_episode in related_episodes and not add(
+            "EPISODES", _episode_line(item)
+        ):
+            break
+    for item in neighbours:
+        if not add("ESTABLISHED", _entity_line(item, short=True)):
+            break
+        canon.entities[item.key] = item
+
+    canon.text = "\n".join(
+        "\n".join([f"{title}:", *body]) for title, body in lines.items() if body
+    )
+    canon.tokens = estimate_tokens(canon.text)
+    return canon
+
+
+def relevant_passages(story: str, names: Iterable[str], budget: int) -> str:
+    """The parts of ``story`` about ``names``, in order, within ``budget`` tokens.
+
+    A story that already fits is returned unchanged.
+    """
+    if estimate_tokens(story) <= budget:
+        return story
+    sentences = [
+        item.strip()
+        for item in re.split(r"(?<=[.!?।])\s+|\n+", story)
+        if item.strip()
+    ]
+    passages = [" ".join(sentences[i : i + 3]) for i in range(0, len(sentences), 3)]
+    terms = {normalize_name(name) for name in names} - {""}
+    terms |= {part for term in terms for part in term.split() if len(part) > 3}
+    seen: set[str] = set()
+    scores = []
+    for index, passage in enumerate(passages):
+        folded = passage.casefold()
+        found = {term for term in terms if _mentions(term, folded)}
+        # First appearances carry most of the description.
+        scores.append((-(len(found) + 3 * len(found - seen)), index))
+        seen |= found
+    chosen = []
+    for _, index in sorted(scores):
+        cost = estimate_tokens(passages[index] + "\n")
+        if cost <= budget:
+            budget -= cost
+            chosen.append(index)
+    return "\n".join(passages[index] for index in sorted(chosen))
+
+
+def compact_json(value: Any) -> str:
+    """JSON for prompts: no indentation, and no \\u escapes for non-Latin text."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)

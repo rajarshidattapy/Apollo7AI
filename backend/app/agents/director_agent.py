@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from uuid import UUID, uuid4
 
 from app.agents.base import AgentContext, AgentResult
@@ -17,6 +16,7 @@ from app.agents.prompts.director_prompts import (
     DIRECTOR_VISION_USER,
 )
 from app.config import settings
+from app.core.knowledge_graph import compact_json
 from app.domain.director import (
     ContinuityBreach,
     CorrectionInstruction,
@@ -40,7 +40,7 @@ PROMPT_VERSION = "director_agent_v2"
 
 
 def _dumps(obj: object, limit: int = 60000) -> str:
-    return json.dumps(obj, indent=2, default=str)[:limit]
+    return compact_json(obj)[:limit]
 
 
 def _director_model() -> str:

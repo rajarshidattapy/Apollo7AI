@@ -613,3 +613,92 @@ def test_final_assembly_orders_scenes_and_writes_manifest_last(
     assert completed.status == "completed"
     assert paths.final_video().read_bytes() == b"".join(expected)
     assert paths.manifest.is_file()
+
+
+class RecordingFaces:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.sources: list[bytes] = []
+
+    def swap(self, source: bytes, target: bytes) -> bytes:
+        self.sources.append(source)
+        if self.error:
+            raise self.error
+        return png_bytes("green")
+
+
+def test_only_single_character_frames_are_face_locked(tmp_path: Path) -> None:
+    accepted, _, workers, _ = configured(tmp_path)
+    workers.faces = RecordingFaces()
+    state = workers.preprocess(accepted.job_id)
+    single = [
+        len(shot.characters_present) == 1
+        for scene in state.normalized_plan.scenes
+        for shot in (scene.shots[0], *scene.shots)  # The start frame, then each end.
+    ]
+    assert any(single)
+    assert workers.faces.sources == [png_bytes("purple")] * sum(single)
+    locked = sha256_bytes(png_bytes("green"))
+    hashes = [
+        state.assets[asset_id].current.sha256
+        for scene in state.scenes
+        for asset_id in scene.asset_ids
+    ]
+    assert [value == locked for value in hashes] == single
+
+
+def test_a_failed_face_lock_keeps_the_generated_frame(tmp_path: Path) -> None:
+    accepted, _, workers, _ = configured(tmp_path)
+    workers.faces = RecordingFaces(RuntimeError("no face found"))
+    state = workers.preprocess(accepted.job_id)
+    assert state.status == "awaiting_scene_approval"
+
+
+@pytest.mark.parametrize(
+    ("final_attempt", "passed"), [(False, False), (True, True)]
+)
+def test_weak_engagement_asks_for_one_retry_but_never_blocks(
+    tmp_path: Path, monkeypatch, final_attempt: bool, passed: bool
+) -> None:
+    accepted, _, workers, _ = prepare_scene_for_video(tmp_path)
+    state = workers.workflow.internal_state(accepted.job_id)
+    scene = state.normalized_plan.scenes[0]
+    bundles = []
+
+    class Planner:
+        def critique(self, bundle):
+            bundles.append(bundle)
+            return critic_report(
+                attempt=1, passed=True, shot_id=scene.shots[0].shot_id
+            ).model_dump()
+
+    class Tribe:
+        def predict(self, video: bytes):
+            assert video == b"clip"
+            return {
+                "timeline": [
+                    {"second": index, "activation": value}
+                    for index, value in enumerate((0.1, 0.01, 0.1, 0.1))
+                ]
+            }
+
+    workers.planner = Planner()
+    workers.tribe = Tribe()
+    monkeypatch.setattr(workers, "_sample_frames", lambda *_, **__: [])
+    monkeypatch.setattr("orpheus_video.workers.probe_video", lambda _: {})
+    candidate = tmp_path / "clip.mp4"
+    candidate.write_bytes(b"clip")
+    report = workers._critique(
+        state=state,
+        scene_plan=scene,
+        boundaries=[],
+        candidate=candidate,
+        character_references={},
+        attempt=1,
+        event_sink=[],
+        final_attempt=final_attempt,
+    )
+    assert report.passed is passed
+    assert report.issues[-1].code == "weak_engagement"
+    assert "Strengthen that moment" in report.retry_prompt
+    assert bundles[0]["engagement"]["weakest_second"] == 1

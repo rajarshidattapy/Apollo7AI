@@ -23,13 +23,22 @@ env:
     valueFrom: openai-api-key
   - name: ELEVENLABS_API_KEY
     valueFrom: elevenlabs-api-key
+  - name: TRIBE_URL
+    valueFrom: tribe-url
+  - name: TRIBE_TOKEN
+    valueFrom: tribe-token
+  - name: FACEFUSION_URL
+    valueFrom: facefusion-url
+  - name: FACEFUSION_TOKEN
+    valueFrom: facefusion-token
   - name: WORKER_PROXY_TOKEN
     valueFrom: worker-proxy-token
   - name: CHARACTER_SERVICE_URL
     value: https://orpheus-character-dev-7474659656753739.aws.databricksapps.com
   - name: CHARACTER_SERVICE_APP_NAME
     valueFrom: character-service
-  # Any OpenAI-compatible provider. The model must accept image input.
+  # Any OpenAI-compatible provider. The critic only checks visuals if the model
+  # accepts images.
   - name: OPENAI_BASE_URL
     value: https://api.openai.com/v1
   - name: OPENAI_MODEL

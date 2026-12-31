@@ -1979,23 +1979,58 @@
             "title": "Attempt"
           },
           "identity_score": {
-            "type": "number",
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Identity Score"
           },
           "anchor_score": {
-            "type": "number",
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Anchor Score"
           },
           "continuity_score": {
-            "type": "number",
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Continuity Score"
           },
           "action_score": {
-            "type": "number",
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Action Score"
           },
           "camera_score": {
-            "type": "number",
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Camera Score"
           },
           "dialogue_score": {
@@ -2010,7 +2045,14 @@
             "title": "Dialogue Score"
           },
           "overall_score": {
-            "type": "number",
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Overall Score"
           },
           "issues": {
@@ -2030,6 +2072,18 @@
               }
             ],
             "title": "Retry Prompt"
+          },
+          "engagement": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engagement"
           },
           "model": {
             "type": "string",

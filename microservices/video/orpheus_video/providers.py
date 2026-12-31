@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,8 @@ from .llm import LLMClient, LLMError
 from .media import MediaValidationError, sanitize_reference_image
 from .models import CriticReport, NormalizedProjectPlan
 from .ports import GeneratedImage, GeneratedVideo, StructuredResult
+
+LOGGER = logging.getLogger("orpheus_video.providers")
 
 
 class ProviderServiceError(RuntimeError):
@@ -60,10 +63,21 @@ def _service_error(
     )
 
 
+VISUAL_SCORES = (
+    "identity_score",
+    "anchor_score",
+    "continuity_score",
+    "action_score",
+    "camera_score",
+    "overall_score",
+)
+
+
 class LLMPlanner:
     """Planner and critic for any OpenAI-compatible LLM.
 
-    The critic sends frames, so the model must accept image input.
+    The critic sends frames. If the model rejects images, it reviews only the
+    dialogue and pacing, and leaves the visual scores empty.
     """
 
     def __init__(self, *, llm: LLMClient, planner_model: str):
@@ -108,31 +122,70 @@ class LLMPlanner:
         evidence = dict(bundle)
         frame_urls = list(evidence.pop("frame_data_urls", []))
         anchor_urls = list(evidence.pop("anchor_data_urls", []))
-        prompt = (
-            "Review this generated scene against its approved anchors and shot "
-            "specification. Return a strict critic report. A pass requires no "
-            "critical issue and high identity, anchor, continuity, action, camera, "
-            "and dialogue fidelity. Timestamp every issue and provide an additive "
-            "retry prompt.\n\n"
-            f"EVIDENCE:\n{json.dumps(evidence, ensure_ascii=False)}"
+        engagement_rules = (
+            "EVIDENCE.engagement, when present, is TRIBE's predicted brain response "
+            "per second. It is uncalibrated: use it only to find weak moments within "
+            "this clip, and never report it as a critical issue."
         )
-        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-        for url in [*anchor_urls, *frame_urls]:
-            content.append(
-                {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+        evidence_text = f"EVIDENCE:\n{json.dumps(evidence, ensure_ascii=False)}"
+        images = [
+            {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+            for url in [*anchor_urls, *frame_urls]
+        ]
+        if images:
+            prompt = (
+                "Review this generated scene against its approved anchors and shot "
+                "specification. Return a strict critic report. Scores run from 0 to "
+                "1. A pass requires no critical issue and high identity, anchor, "
+                "continuity, action, camera, and dialogue fidelity. Timestamp every "
+                "issue and provide an additive retry prompt. "
+                f"{engagement_rules}\n\n{evidence_text}"
             )
+            try:
+                return self._critic_report(
+                    content=[{"type": "text", "text": prompt}, *images], visual=True
+                )
+            except ProviderServiceError as error:
+                # complete_json wraps the last provider error in its own.
+                rejection = getattr(error.__cause__, "__cause__", None)
+                if getattr(rejection, "status_code", None) not in {400, 422}:
+                    raise
+                LOGGER.warning("The LLM rejected the critic's images: %s", rejection)
+        return self._critic_report(
+            content=(
+                "You cannot see this generated scene. Review only its dialogue "
+                "(transcript against expected_dialogue; null score when no dialogue "
+                "is expected or no transcript is given) and its pacing. Do not "
+                "report or guess any visual issue. Scores run from 0 to 1. Timestamp "
+                "every issue and provide an additive retry prompt. "
+                f"{engagement_rules}\n\n{evidence_text}"
+            ),
+            visual=False,
+        )
+
+    def _critic_report(self, *, content: Any, visual: bool) -> StructuredResult:
         schema = CriticReport.model_json_schema()
-        # These fields are workflow-owned audit metadata, not model output.
-        # Remove them from the provider schema and add them after the response.
-        audit = {"attempt": 1, "model": self.planner_model, "created_at": "pending"}
-        for field in audit:
+        # The workflow sets these fields, so the model must not.
+        owned: dict[str, Any] = {
+            "attempt": 1,
+            "model": self.planner_model,
+            "created_at": "pending",
+            "engagement": None,
+        }
+        if not visual:
+            owned.update(dict.fromkeys(VISUAL_SCORES))
+        for field in owned:
             schema["properties"].pop(field, None)
             if field in schema.get("required", []):
                 schema["required"].remove(field)
 
         def validate(value: dict[str, Any]) -> dict[str, Any]:
-            value = {key: item for key, item in value.items() if key not in audit}
-            CriticReport.model_validate({**value, **audit})
+            value = {key: item for key, item in value.items() if key not in owned}
+            if visual and any(value.get(field) is None for field in VISUAL_SCORES):
+                raise ValueError("The critic left out a visual score.")
+            CriticReport.model_validate({**value, **owned})
+            if not visual:
+                value.update(dict.fromkeys(VISUAL_SCORES))
             return value
 
         return self._structured(

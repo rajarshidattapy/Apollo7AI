@@ -32,10 +32,11 @@ from .adapters import (
     DatabricksAppAuthenticator,
     StaticCharacterGateway,
 )
-from .config import Settings
+from .config import Settings, modal_client
 from .jobs import DatabricksJobRunner, RecordingJobRunner
 from .llm import LLMClient
 from .media import MediaValidationError, sanitize_reference_image, validate_audio
+from .modal_services import FaceFusionClient, ModalServiceError, TribeClient
 from .models import (
     ApproveSceneRequest,
     CreateVideoJobRequest,
@@ -460,6 +461,52 @@ def create_app(
                 media_provider().transcribe, path.as_posix()
             )
         return {"text": text}
+
+    def modal_provider(client: Any, prefix: str) -> Any:
+        configured = modal_client(client, prefix)
+        if configured is None:
+            raise WorkflowError(
+                f"{prefix.lower()}_not_configured",
+                f"{prefix}_URL and {prefix}_TOKEN are not configured.",
+                status_code=503,
+            )
+        return configured
+
+    @application.exception_handler(ModalServiceError)
+    async def modal_error(request: Request, error: ModalServiceError):
+        return _error_response(
+            request,
+            code="modal_service_failed",
+            message=str(error),
+            status_code=502,
+            retryable=True,
+        )
+
+    @application.post("/api/internal/providers/tribe", include_in_schema=False)
+    async def proxy_tribe(
+        video: Annotated[UploadFile, File()],
+        worker_token: Annotated[
+            str | None, Header(alias="X-Orpheus-Worker-Token")
+        ] = None,
+    ) -> dict[str, Any]:
+        require_worker(worker_token)
+        client = modal_provider(TribeClient, "TRIBE")
+        return await asyncio.to_thread(client.predict, await video.read())
+
+    @application.post("/api/internal/providers/facefusion", include_in_schema=False)
+    async def proxy_facefusion(
+        source: Annotated[UploadFile, File()],
+        target: Annotated[UploadFile, File()],
+        worker_token: Annotated[
+            str | None, Header(alias="X-Orpheus-Worker-Token")
+        ] = None,
+    ) -> Response:
+        require_worker(worker_token)
+        client = modal_provider(FaceFusionClient, "FACEFUSION")
+        value = await asyncio.to_thread(
+            client.swap, await source.read(), await target.read()
+        )
+        return Response(value, media_type="image/png")
 
     @application.post(
         "/api/internal/providers/video",

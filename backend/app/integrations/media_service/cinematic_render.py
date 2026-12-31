@@ -11,6 +11,25 @@ from uuid import UUID
 from app.config import settings
 
 
+def to_png(content: bytes) -> bytes:
+    """Convert an image to PNG, which FaceFusion requires."""
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return content
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required to convert images.")
+    completed = subprocess.run(
+        [ffmpeg, "-i", "pipe:0", "-frames:v", "1", "-c:v", "png"]
+        + ["-f", "image2pipe", "pipe:1"],
+        input=content,
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0 or not completed.stdout:
+        raise RuntimeError("The image could not be converted to PNG.")
+    return completed.stdout
+
+
 class LocalCinematicRenderer:
     """Deterministic local renderer used for development and end-to-end tests.
 

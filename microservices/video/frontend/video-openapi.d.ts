@@ -230,7 +230,10 @@ export interface components {
         };
         /** Body_attach_scene_audio_v1_video_jobs__job_id__scenes__scene_id__audio_post */
         Body_attach_scene_audio_v1_video_jobs__job_id__scenes__scene_id__audio_post: {
-            /** Audio */
+            /**
+             * Audio
+             * Format: binary
+             */
             audio: string;
         };
         /** Body_revise_scene_asset_v1_video_jobs__job_id__scenes__scene_id__assets__asset_id__revisions_post */
@@ -365,23 +368,27 @@ export interface components {
             /** Attempt */
             attempt: number;
             /** Identity Score */
-            identity_score: number;
+            identity_score: number | null;
             /** Anchor Score */
-            anchor_score: number;
+            anchor_score: number | null;
             /** Continuity Score */
-            continuity_score: number;
+            continuity_score: number | null;
             /** Action Score */
-            action_score: number;
+            action_score: number | null;
             /** Camera Score */
-            camera_score: number;
+            camera_score: number | null;
             /** Dialogue Score */
             dialogue_score?: number | null;
             /** Overall Score */
-            overall_score: number;
+            overall_score: number | null;
             /** Issues */
             issues?: components["schemas"]["CriticIssue"][];
             /** Retry Prompt */
             retry_prompt?: string | null;
+            /** Engagement */
+            engagement?: {
+                [key: string]: unknown;
+            } | null;
             /** Model */
             model: string;
             /** Created At */
@@ -562,6 +569,8 @@ export interface components {
             title: string;
             /** Duration Seconds */
             duration_seconds: number;
+            /** Editorial Target Duration Seconds */
+            editorial_target_duration_seconds: number;
             /** Location */
             location: string;
             /**

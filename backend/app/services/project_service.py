@@ -13,6 +13,7 @@ from app.schemas.common import (
     ProjectResponse,
     ProjectUpdateRequest,
 )
+from app.services.knowledge_graph_service import knowledge_graph_service
 
 
 def _to_response(project: ProjectORM) -> ProjectResponse:
@@ -30,6 +31,8 @@ def _to_response(project: ProjectORM) -> ProjectResponse:
         output_formats=[OutputFormat(f) for f in (project.output_formats or [])],
         creative_preferences=CreativePreferences(**prefs),
         current_workflow_run_id=project.current_workflow_run_id,
+        series_id=project.series_id,
+        episode_number=project.episode_number,
         created_at=project.created_at,
         updated_at=project.updated_at,
     )
@@ -56,6 +59,10 @@ class ProjectService:
         )
         session.add(project)
         await session.flush()
+        if data.continues_project_id:
+            await knowledge_graph_service.continue_series(
+                session, project, data.continues_project_id
+            )
         return _to_response(project)
 
     async def get(

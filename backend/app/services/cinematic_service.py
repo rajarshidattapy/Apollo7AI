@@ -5,6 +5,7 @@ import base64
 import copy
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -50,7 +51,10 @@ from app.integrations.media_service.cinematic_audio_service import (
     cinematic_audio_service_client,
 )
 from app.integrations.media_service.cinematic_providers import VIDEO_PROVIDER_ID
-from app.integrations.media_service.cinematic_render import local_cinematic_renderer
+from app.integrations.media_service.cinematic_render import (
+    local_cinematic_renderer,
+    to_png,
+)
 from app.integrations.media_service.cinematic_video_service import (
     CinematicVideoServiceClient,
     CinematicVideoServiceCompiler,
@@ -58,6 +62,10 @@ from app.integrations.media_service.cinematic_video_service import (
     cinematic_video_service_client,
 )
 from app.integrations.media_service.elevenlabs_flows import ElevenLabsError
+from app.integrations.media_service.modal_services import (
+    FaceFusionClient,
+    ModalServiceError,
+)
 from app.models.orm import (
     MediaAssetORM,
     ProductionApprovalORM,
@@ -72,6 +80,9 @@ from app.schemas.production import (
     CinematicProjectResponse,
     ProductionTaskResponse,
 )
+from app.services.knowledge_graph_service import knowledge_graph_service
+
+logger = logging.getLogger("orpheus.cinematic")
 
 GATE_STAGE: dict[ApprovalGate, ProductionStage] = {
     ApprovalGate.BRIEF: ProductionStage.BRIEF_REVIEW,
@@ -251,7 +262,9 @@ class CinematicProductionService:
                 "autopilot_mode": data.autopilot_mode,
             },
             production_stage=ProductionStage.BRIEF_REVIEW,
-            production_profile=data.model_dump(mode="json", exclude={"story"}),
+            production_profile=data.model_dump(
+                mode="json", exclude={"story", "continues_project_id"}
+            ),
             budget_limit_usd=data.budget_limit_usd,
         )
         session.add(project)
@@ -266,9 +279,14 @@ class CinematicProductionService:
             )
         )
 
+        if data.continues_project_id:
+            await knowledge_graph_service.continue_series(
+                session, project, data.continues_project_id
+            )
         brief_draft = await cinematic_director.draft_brief(
             data,
             fallback=lambda: self._draft_brief(data),
+            canon=await knowledge_graph_service.canon(session, project, data.story),
         )
         brief_payload = brief_draft.value.model_dump(mode="json")
         brief_payload["generation_metadata"] = brief_draft.metadata()
@@ -345,6 +363,8 @@ class CinematicProductionService:
             budget_limit_usd=project.budget_limit_usd,
             estimated_cost_usd=project.estimated_cost_usd or 0.0,
             actual_cost_usd=project.actual_cost_usd or 0.0,
+            series_id=project.series_id,
+            episode_number=project.episode_number,
             artifacts=[_to_artifact_response(row) for row in artifacts],
             tasks=[_to_task_response(row) for row in tasks],
             created_at=project.created_at,
@@ -1323,6 +1343,15 @@ class CinematicProductionService:
         project_id: UUID,
         owner_id: str,
     ) -> CinematicProjectResponse:
+        # The worker and the browser both sync. Only one may advance the project at
+        # a time, or both would pay for the same clip retry.
+        locked = await session.execute(
+            select(ProjectORM.id)
+            .where(ProjectORM.id == project_id, ProjectORM.owner_id == owner_id)
+            .with_for_update(skip_locked=True)
+        )
+        if locked.scalar_one_or_none() is None:
+            return await self.snapshot(session, project_id, owner_id)
         project = await self._get_owned(session, project_id, owner_id)
         if self.settings.cinematic_media_mode == "services":
             await self._sync_character_reference(session, project)
@@ -1477,6 +1506,7 @@ class CinematicProductionService:
                     brief.model_dump(mode="json"),
                     source,
                 ),
+                canon=await knowledge_graph_service.canon(session, project, source),
             )
             script_payload = script_draft.value.model_dump(mode="json")
             script_payload["generation_metadata"] = script_draft.metadata()
@@ -1498,6 +1528,7 @@ class CinematicProductionService:
             await self._create_voices(session, project)
             target = ProductionStage.VOICE_REVIEW
         elif gate == ApprovalGate.WORLD:
+            await knowledge_graph_service.ingest(session, project)
             await self._create_voices(session, project)
             target = ProductionStage.VOICE_REVIEW
         elif gate == ApprovalGate.VOICE:
@@ -1590,6 +1621,7 @@ class CinematicProductionService:
                     decided_by=project.owner_id,
                 )
             )
+        await knowledge_graph_service.ingest(session, project)
 
     async def _create_world(
         self,
@@ -1606,15 +1638,27 @@ class CinematicProductionService:
         )
         script = CinematicScript.model_validate(script_payload)
         story = await self._story_source(session, project.id)
-        world_draft = await cinematic_director.draft_world(
-            brief=brief,
-            script=script,
-            story=story,
-            fallback=self._draft_world,
+        canon = await knowledge_graph_service.canon(
+            session, project, script.model_dump_json()
         )
+        known = canon.specs() if canon.visual_bible else {}
+        if known:
+            world_draft = await cinematic_director.draft_episode_world(
+                script=script, story=story, canon=canon
+            )
+        else:
+            world_draft = await cinematic_director.draft_world(
+                brief=brief,
+                script=script,
+                story=story,
+                fallback=self._draft_world,
+            )
         world = world_draft.value
         metadata = world_draft.metadata()
-        await self._prepare_world_media(session, project, world)
+        fresh, portraits = await self._reuse_world_media(
+            session, project, world, known
+        )
+        await self._prepare_world_media(session, project, fresh, portraits)
         artifacts: list[tuple[ArtifactKind, str, Any]] = [
             *[
                 (ArtifactKind.CHARACTER, item.entity_id, item)
@@ -1639,11 +1683,114 @@ class CinematicProductionService:
                 created_by="world_development_agent",
             )
 
+    async def _reuse_world_media(
+        self,
+        session: AsyncSession,
+        project: ProjectORM,
+        world: WorldDraft,
+        known: dict[str, CharacterSpec | LocationSpec | PropSpec],
+    ) -> tuple[WorldDraft, dict[str, tuple[bytes, str]]]:
+        """Copy images of unchanged series entities from earlier episodes.
+
+        Returns the part of ``world`` that still needs images, and the earlier
+        portraits of characters whose look changed, to keep their faces.
+        """
+        portraits: dict[str, tuple[bytes, str]] = {}
+        if self.settings.cinematic_media_mode != "elevenlabs" or not known:
+            return world, portraits
+        # Asset type -> the spec field that links to it.
+        links = {
+            CharacterSpec: {
+                "character_portrait": "preview_url",
+                "character_sheet": "character_sheet_url",
+                "character_angle_grid": "angle_grid_url",
+            },
+            LocationSpec: {"location_plate": "preview_url"},
+            PropSpec: {"prop_reference": "preview_url"},
+        }
+        reused: set[str] = set()
+        for item in (*world.characters, *world.locations, *world.props):
+            key = item.entity_id
+            if key not in known:
+                continue
+            assets = await knowledge_graph_service.reference_assets(
+                session, project, key
+            )
+            images: dict[str, bytes] = {}
+            for asset_type in links[type(item)]:
+                if asset_type not in assets:
+                    continue
+                try:
+                    path = local_cinematic_renderer.resolve_asset(
+                        assets[asset_type].storage_key
+                    )
+                except FileNotFoundError:
+                    continue
+                images[asset_type] = await asyncio.to_thread(path.read_bytes)
+            if item != known[key] or len(images) < len(links[type(item)]):
+                if "character_portrait" in images:
+                    portraits[key] = (
+                        images["character_portrait"],
+                        assets["character_portrait"].mime_type,
+                    )
+                continue
+
+            for asset_type, field_name in links[type(item)].items():
+                path, metadata = await asyncio.to_thread(
+                    local_cinematic_renderer.write_asset,
+                    project_id=project.id,
+                    category="world",
+                    name=f"{key}-{asset_type}-v1",
+                    suffix=".png",
+                    content=images[asset_type],
+                )
+                await self._record_media_asset(
+                    session,
+                    project,
+                    asset_type=asset_type,
+                    entity_id=key,
+                    path=path,
+                    mime_type=assets[asset_type].mime_type,
+                    metadata={
+                        **metadata,
+                        "provider": "series_canon",
+                        "reused_from_project": str(assets[asset_type].project_id),
+                    },
+                )
+                setattr(
+                    item, field_name, self._world_asset_url(project.id, asset_type, key)
+                )
+            if isinstance(item, PropSpec):
+                item.sheet_url = item.preview_url
+            if isinstance(item, CharacterSpec):
+                item.reference_status = "approved"
+                item.provider_job_id = f"series:{metadata['sha256'][:24]}"
+                task = self._new_task(
+                    project,
+                    stage=ProductionStage.WORLD_REVIEW,
+                    operation="prepare_character_reference",
+                    provider="series_canon",
+                    purpose=GenerationPurpose.KEYFRAME,
+                    input_payload={"character_id": key, "revision": 1},
+                )
+                task.status = "completed"
+                task.output_payload = {"angle_grid_sha256": metadata["sha256"]}
+                session.add(task)
+            reused.add(key)
+        fresh = WorldDraft.model_construct(
+            characters=[i for i in world.characters if i.entity_id not in reused],
+            locations=[i for i in world.locations if i.entity_id not in reused],
+            props=[i for i in world.props if i.entity_id not in reused],
+            visual_bible=world.visual_bible,
+        )
+        return fresh, portraits
+
     async def _prepare_world_media(
         self,
         session: AsyncSession,
         project: ProjectORM,
         world: WorldDraft,
+        known_portraits: dict[str, tuple[bytes, str]],
     ) -> None:
         if self.settings.cinematic_media_mode == "elevenlabs":
             self._require_service_resources("ELEVENLABS_API_KEY")
@@ -1694,7 +1841,18 @@ class CinematicProductionService:
 
         try:
             first_images = await asyncio.gather(
-                *[generate_image(prompt=prompt) for _, _, prompt in first_pass]
+                *[
+                    generate_image(
+                        prompt=(
+                            f"{prompt} Keep the exact face and identity of the "
+                            "supplied reference."
+                        ),
+                        references=[known_portraits[model.entity_id]],
+                    )
+                    if model.entity_id in known_portraits
+                    else generate_image(prompt=prompt)
+                    for _, model, prompt in first_pass
+                ]
             )
         except (httpx.HTTPError, RuntimeError, ValueError) as error:
             raise self._provider_app_error(
@@ -2473,10 +2631,14 @@ class CinematicProductionService:
         task.idempotency_key = idempotency_key
         task.status = "running"
         session.add(task)
+        options: dict[str, Any] = {}
+        if self.settings.cinematic_media_mode == "elevenlabs":
+            options["keyframes"] = await self._prepare_keyframes(session, project)
         try:
             accepted = await self.video_client.create_job(
                 package,
                 idempotency_key=idempotency_key,
+                **options,
             )
         except (httpx.HTTPError, RuntimeError, ValueError) as error:
             task.status = "failed"
@@ -2495,6 +2657,147 @@ class CinematicProductionService:
             "target_duration_seconds": package.target_duration_seconds,
             "generation_duration_seconds": package.generation_duration_seconds,
         }
+
+    async def _prepare_keyframes(
+        self,
+        session: AsyncSession,
+        project: ProjectORM,
+    ) -> dict[str, str]:
+        """Create a face-locked first frame for each shot that shows one character.
+
+        FaceFusion cannot tell characters apart, so shared shots are left to the
+        video model. Returns storage keys by shot ID.
+        """
+        if not (self.settings.facefusion_url and self.settings.facefusion_token):
+            return {}
+        faces = FaceFusionClient(
+            self.settings.facefusion_url, self.settings.facefusion_token
+        )
+        shots = [
+            ShotSpec.model_validate(item.payload)
+            for item in await self._latest_artifacts(session, project.id)
+            if ArtifactKind(item.kind) == ArtifactKind.SHOT
+        ]
+        keyframes: dict[str, str] = {}
+        pending: list[tuple[ShotSpec, str, bytes, list[tuple[bytes, str]]]] = []
+        for shot in shots:
+            if len(shot.character_ids) != 1:
+                continue
+            references: dict[str, tuple[bytes, str]] = {}
+            for asset_type, entity_id in (
+                ("character_portrait", shot.character_ids[0]),
+                ("character_sheet", shot.character_ids[0]),
+                ("location_plate", shot.location_id),
+            ):
+                media = await self._latest_media_asset(
+                    session, project.id, asset_type, entity_id
+                )
+                if media is None:
+                    continue
+                try:
+                    path = local_cinematic_renderer.resolve_asset(media.storage_key)
+                    references[asset_type] = (path.read_bytes(), media.mime_type)
+                except OSError:
+                    continue
+            portrait = references.pop("character_portrait", None)
+            if portrait is None or "character_sheet" not in references:
+                continue
+            # Unchanged inputs reuse the stored keyframe, so a retry costs nothing.
+            digest = hashlib.sha256(shot.prompt.encode())
+            for content, _ in (portrait, *references.values()):
+                digest.update(hashlib.sha256(content).digest())
+            fingerprint = digest.hexdigest()
+            existing = await self._latest_media_asset(
+                session, project.id, "shot_keyframe", shot.entity_id
+            )
+            if (
+                existing is not None
+                and (existing.metadata_ or {}).get("fingerprint") == fingerprint
+            ):
+                try:
+                    local_cinematic_renderer.resolve_asset(existing.storage_key)
+                    keyframes[shot.entity_id] = existing.storage_key
+                    continue
+                except FileNotFoundError:
+                    pass
+            pending.append(
+                (shot, fingerprint, portrait[0], list(references.values()))
+            )
+
+        image_slots = asyncio.Semaphore(4)
+
+        async def create(
+            shot: ShotSpec,
+            face: bytes,
+            references: list[tuple[bytes, str]],
+        ) -> tuple[Any, bytes, bool]:
+            async with image_slots:
+                image = await self.asset_client.generate_image(
+                    prompt=self._keyframe_prompt(shot, has_location=len(references) > 1),
+                    references=references,
+                )
+            frame = await asyncio.to_thread(to_png, image.content)
+            try:
+                source = await asyncio.to_thread(to_png, face)
+                return image, await asyncio.to_thread(faces.swap, source, frame), True
+            except (ModalServiceError, RuntimeError) as error:
+                logger.warning("Face lock skipped for %s: %s", shot.entity_id, error)
+                return image, frame, False
+
+        try:
+            created = await asyncio.gather(
+                *[create(shot, face, refs) for shot, _, face, refs in pending]
+            )
+        except (httpx.HTTPError, RuntimeError, ValueError) as error:
+            raise self._provider_app_error(
+                "The shot keyframes could not be generated.",
+                error,
+            ) from error
+        for (shot, fingerprint, _, _), (image, frame, face_locked) in zip(
+            pending, created, strict=True
+        ):
+            path, metadata = await asyncio.to_thread(
+                local_cinematic_renderer.write_asset,
+                project_id=project.id,
+                category="keyframes",
+                name=f"{shot.entity_id}-{fingerprint[:12]}",
+                suffix=".png",
+                content=frame,
+            )
+            asset = await self._record_media_asset(
+                session,
+                project,
+                asset_type="shot_keyframe",
+                entity_id=shot.entity_id,
+                path=path,
+                mime_type="image/png",
+                metadata={
+                    **metadata,
+                    "provider": "elevenlabs_image",
+                    "model": image.model,
+                    "request_id": image.request_id,
+                    "fingerprint": fingerprint,
+                    "face_locked": face_locked,
+                },
+            )
+            keyframes[shot.entity_id] = asset.storage_key
+        return keyframes
+
+    @staticmethod
+    def _keyframe_prompt(shot: ShotSpec, *, has_location: bool) -> str:
+        return (
+            "Create the first frame of a film shot as one photorealistic 16:9 still. "
+            "Input image 1 is the character sheet: keep that exact face, hair, body, "
+            "and wardrobe. "
+            + (
+                "Input image 2 is the location: keep its geography and light. "
+                if has_location
+                else ""
+            )
+            + "Show the character once, with the face clearly visible and lit. Do not "
+            "copy the layout of a reference. No other people, split panels, text, or "
+            f"watermark.\n\n{shot.prompt}"
+        )
 
     async def _approve_remote_anchors(
         self,
@@ -3150,6 +3453,7 @@ class CinematicProductionService:
         )
         for shot in shots:
             remote_scene = scene_by_id.get(shot.entity_id, {})
+            report = self._latest_critic_report(remote_scene)
             candidate = GenerationCandidate(
                 candidate_id=f"{job_id}:{shot.entity_id}",
                 shot_id=shot.entity_id,
@@ -3171,7 +3475,11 @@ class CinematicProductionService:
                 ),
                 prompt=shot.prompt,
                 scores=self._scene_scores(remote_scene),
-                passed=True,
+                passed=bool(report.get("passed", True)),
+                failure_reasons=[
+                    str(item.get("message") if isinstance(item, dict) else item)
+                    for item in report.get("issues") or []
+                ],
                 estimated_cost_usd=0,
             )
             final_artifacts.append(
@@ -3600,13 +3908,17 @@ class CinematicProductionService:
         }
 
     @staticmethod
-    def _scene_scores(scene: dict[str, Any]) -> dict[str, float]:
+    def _latest_critic_report(scene: dict[str, Any]) -> dict[str, Any]:
         reports = [
             item.get("critic")
             for item in scene.get("video_attempts") or []
             if item.get("critic")
         ]
-        report = reports[-1] if reports else {}
+        return reports[-1] if reports else {}
+
+    @classmethod
+    def _scene_scores(cls, scene: dict[str, Any]) -> dict[str, float]:
+        report = cls._latest_critic_report(scene)
         mappings = {
             "identity": "identity_score",
             "anchor": "anchor_score",

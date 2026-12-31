@@ -12,6 +12,7 @@ from app.agents.base import AgentContext
 from app.agents.director_agent import director_agent
 from app.config import settings
 from app.core.errors import AppError
+from app.core.knowledge_graph import Canon, compact_json
 from app.domain.director import (
     CorrectionInstruction,
     CreativeVision,
@@ -40,6 +41,7 @@ from app.models.orm import (
 from app.orchestration.engine import orchestration_engine
 from app.orchestration.revision_router import revision_router
 from app.services.generation_service import generation_service
+from app.services.knowledge_graph_service import knowledge_graph_service
 from app.services.screenplay_service import screenplay_service
 
 REVISION_TARGET_TO_JOBS: dict[RevisionTarget, list[GenerationType]] = {
@@ -183,7 +185,11 @@ class DirectorService:
         project: ProjectORM,
         scene_id: UUID | None = None,
     ) -> dict:
-        """Sibling scenes + latest reviews + locked human rules for consistency."""
+        """What a review needs to judge consistency.
+
+        For one scene: its neighbours in full, the others in outline, unresolved
+        reviews, and what earlier episodes established about what is in the scene.
+        """
         vision = await self.get_vision(project)
         scenes_result = await session.execute(
             select(SceneORM).where(
@@ -191,25 +197,27 @@ class DirectorService:
                 SceneORM.deleted_at.is_(None),
             )
         )
-        scenes = scenes_result.scalars().all()
+        scenes = sorted(
+            scenes_result.scalars().all(),
+            key=lambda s: (s.payload or {}).get("sequence_number") or 0,
+        )
+        position = next((i for i, s in enumerate(scenes) if s.id == scene_id), None)
         sibling_summaries = []
-        for s in scenes:
-            if scene_id and s.id == scene_id:
+        for index, s in enumerate(scenes):
+            if index == position:
                 continue
             payload = s.payload or {}
-            sibling_summaries.append(
-                {
-                    "scene_id": str(s.id),
-                    "status": s.status,
-                    "version": s.version,
-                    "title": payload.get("title"),
-                    "sequence": payload.get("sequence") or payload.get("scene_number"),
-                    "emotional_objective": payload.get("emotional_objective"),
-                    "visual_package": payload.get("visual_package"),
-                    "location": payload.get("location"),
-                    "characters": payload.get("characters"),
-                }
-            )
+            summary = {
+                "scene_id": str(s.id),
+                "status": s.status,
+                "title": payload.get("title"),
+                "sequence": payload.get("sequence_number"),
+                "location": payload.get("location"),
+                "emotional_arc": payload.get("emotional_arc"),
+            }
+            if position is not None and abs(index - position) == 1:
+                summary["visual_package"] = payload.get("visual_package")
+            sibling_summaries.append(summary)
 
         reviews_result = await session.execute(
             select(DirectorReviewORM)
@@ -235,15 +243,35 @@ class DirectorService:
                     ),
                 }
 
+        reviews = list(latest_by_scene.values())
+        canon = Canon()
+        if scene_id:
+            reviews = [
+                item
+                for item in reviews
+                if item["scene_id"] == str(scene_id)
+                or item["issues"]
+                or not item["approved"]
+            ]
+            if position is not None:
+                canon = await knowledge_graph_service.canon(
+                    session, project, compact_json(scenes[position].payload or {})
+                )
         prefs = project.creative_preferences or {}
+        report = prefs.get("director_continuity_report") or {}
         return {
             "vision_continuity_priorities": (vision.continuity_priorities if vision else []),
             "locked_rules": (vision.locked_rules if vision else [])
             + list(prefs.get("director_locked_rules") or []),
             "human_notes": prefs.get("director_human_notes"),
             "sibling_scenes": sibling_summaries,
-            "latest_reviews_by_scene": list(latest_by_scene.values()),
-            "last_continuity_report": prefs.get("director_continuity_report"),
+            "latest_reviews_by_scene": reviews,
+            "last_continuity_report": {
+                key: report[key]
+                for key in ("summary", "breaches", "recommended_action")
+                if key in report
+            },
+            "series_canon": canon.text,
         }
 
     async def _transition_if_needed(

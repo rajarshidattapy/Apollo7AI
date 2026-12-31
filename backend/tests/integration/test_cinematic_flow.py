@@ -1,7 +1,9 @@
 import asyncio
+import json
 import os
 import shutil
 import subprocess
+import time
 import wave
 from base64 import b64decode
 from io import BytesIO
@@ -9,18 +11,29 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import httpx
+
 import app.api.v1.cinematic as cinematic_routes
 import pytest
 from app.config import Settings
 from app.core.database import engine
+from app.core.security import get_current_user_id
 from app.integrations.media_service.cinematic_asset_service import (
     CharacterJob,
     GeneratedImage,
 )
 from app.integrations.media_service.cinematic_audio_service import AudioRender
 from app.integrations.media_service.cinematic_render import local_cinematic_renderer
+from app.integrations.media_service import cinematic_video_service
+from app.integrations.media_service.cinematic_video_service import (
+    CinematicVideoServiceClient,
+)
+from app.integrations.media_service.modal_services import FaceFusionClient
 from app.main import app
+from app.services import cinematic_service
 from app.services.cinematic_service import CinematicProductionService
+from app.workers import story_tasks
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.integration
@@ -29,6 +42,18 @@ PNG = b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
     "+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
+
+
+@pytest.fixture(autouse=True)
+def sign_in_with_header():
+    """Take the user from X-User-Id instead of a Clerk session."""
+
+    def user_id(request: Request) -> str:
+        return request.headers["X-User-Id"]
+
+    app.dependency_overrides[get_current_user_id] = user_id
+    yield
+    app.dependency_overrides.pop(get_current_user_id)
 
 
 def wav_bytes(duration_seconds: int = 1) -> bytes:
@@ -855,3 +880,138 @@ def test_service_backed_story_to_provider_master(
         )
         assert response.status_code == 200, response.text
         assert response.json()["project"]["stage"] == "completed"
+
+
+@pytest.mark.skipif(
+    os.getenv("RUN_DATABASE_INTEGRATION") != "1",
+    reason="Set RUN_DATABASE_INTEGRATION=1 with a migrated test PostgreSQL database.",
+)
+def test_elevenlabs_story_is_face_locked_and_reviewed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"X-User-Id": str(uuid4())}
+    clip = provider_video(tmp_path / "clip.mp4")
+    bodies: list[dict[str, Any]] = []
+    swaps: list[tuple[bytes, bytes]] = []
+    reviews: list[str] = []
+
+    def flows(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "signed.example":
+            return httpx.Response(200, content=clip)
+        if request.method == "POST":
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"id": f"video_{len(bodies)}"})
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "content_url": "https://signed.example/clip",
+                "content_mime_type": "video/mp4",
+            },
+        )
+
+    def swap(_: FaceFusionClient, source: bytes, target: bytes) -> bytes:
+        swaps.append((source, target))
+        return PNG + b"face-locked"
+
+    async def review(_: bytes, *, prompt: str, **__: Any) -> dict[str, Any]:
+        reviews.append(prompt)
+        passed = len(reviews) != 1  # Reject the first clip once.
+        return {
+            "passed": passed,
+            "identity_score": 0.9,
+            "issues": [] if passed else ["Face drifts."],
+            "retry_prompt": "" if passed else "Hold the face.",
+        }
+
+    monkeypatch.setattr(FaceFusionClient, "swap", swap)
+    monkeypatch.setattr(cinematic_video_service, "review_clip", review)
+    monkeypatch.setattr(cinematic_video_service, "VIDEO_POLL_SECONDS", 0)
+    monkeypatch.setattr(local_cinematic_renderer, "root", tmp_path)
+    runtime = Settings(
+        _env_file=None,
+        database_url="postgresql+asyncpg://unused",
+        elevenlabs_api_key="eleven-key",
+        openai_api_key="llm-key",
+        facefusion_url="https://face.example",
+        facefusion_token="face-token",
+    )
+    service = CinematicProductionService(
+        runtime=runtime,
+        asset_client=FakeAssetClient(),
+        audio_client=FakeAudioClient(),
+        video_client=CinematicVideoServiceClient(
+            runtime, flows_transport=httpx.MockTransport(flows)
+        ),
+    )
+    for module in (cinematic_routes, cinematic_service):
+        monkeypatch.setattr(module, "cinematic_production_service", service)
+
+    async def no_redis(*_: Any) -> None:
+        raise ConnectionError
+
+    # Without Redis, gate approvals run in the API process.
+    monkeypatch.setattr(story_tasks, "create_pool", no_redis)
+    asyncio.run(engine.dispose(close=False))
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/cinematic/projects",
+            headers=headers,
+            json={
+                "title": "The Last Signal - ElevenLabs",
+                "story": (
+                    "At dawn, a signal keeper discovers the final beacon is failing. "
+                    "She crosses the abandoned station with its worn ignition key "
+                    "while a storm closes over the valley. She turns the key, the "
+                    "light returns, and the storm reveals a path home."
+                ),
+                "target_duration_seconds": 30,
+            },
+        )
+        assert response.status_code == 201, response.text
+        project_id = response.json()["id"]
+        for gate in ("brief", "script", "voice", "storyboard"):
+            response = client.post(
+                f"/v1/cinematic/projects/{project_id}/gates/{gate}",
+                headers=headers,
+                json={"decision": "approved"},
+            )
+            assert response.status_code == 200, response.text
+            deadline = time.monotonic() + 30
+            while True:
+                project = client.get(
+                    f"/v1/cinematic/projects/{project_id}", headers=headers
+                ).json()
+                task = next(
+                    item
+                    for item in project["tasks"]
+                    if item["operation"] == f"advance_{gate}_gate"
+                )
+                if task["status"] in {"completed", "failed"}:
+                    break
+                assert time.monotonic() < deadline, task
+                time.sleep(0.05)
+            assert task["status"] == "completed", task
+
+        submitted = len(bodies)
+        assert swaps
+        framed = [body for body in bodies if "start_frame" in body]
+        assert len(framed) == len(swaps)
+
+        for _ in range(100):
+            response = client.post(
+                f"/v1/cinematic/projects/{project_id}/sync", headers=headers
+            )
+            assert response.status_code == 200, response.text
+            project = response.json()
+            if project["stage"] == "final_cut_review":
+                break
+        assert project["stage"] == "final_cut_review"
+
+    assert len(bodies) > submitted  # Only the rejected shot was generated again.
+    assert all("Hold the face." in body["prompt"] for body in bodies[submitted:])
+    clips = [item for item in project["artifacts"] if item["kind"] == "final_clip"]
+    assert all(item["payload"]["passed"] for item in clips)
+    assert all(item["payload"]["scores"] == {"identity": 0.9} for item in clips)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 from .elevenlabs_flows import (
     DEFAULT_IMAGE_MODEL,
@@ -11,12 +13,20 @@ from .elevenlabs_flows import (
 )
 from .llm import DEFAULT_BASE_URL
 
+T = TypeVar("T")
+
 DEFAULT_PLANNER_MODEL = "gpt-5.6"
 DEFAULT_TRANSCRIPTION_MODEL = "scribe_v2"
 
 
 def _env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
+
+
+def modal_client(client: Callable[[str, str], T], prefix: str) -> T | None:
+    """Build a TRIBE or FaceFusion client, or None when it is not configured."""
+    url, token = _env(f"{prefix}_URL"), _env(f"{prefix}_TOKEN")
+    return client(url, token) if url and token else None
 
 
 def _optional_int(name: str) -> int | None:

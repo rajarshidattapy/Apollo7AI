@@ -12,6 +12,7 @@ from app.domain.enums import ProjectStatus
 from app.domain.screenplay import Screenplay, ScreenplayParameters, ScriptAnalysis
 from app.models.orm import ProjectORM, SceneORM, ScreenplayVersionORM, ScriptAnalysisORM
 from app.orchestration.engine import orchestration_engine
+from app.services.knowledge_graph_service import knowledge_graph_service
 from app.services.source_service import source_service
 
 
@@ -140,6 +141,11 @@ class ScreenplayService:
                 "parameters": parameters.model_dump(mode="json"),
                 "title": project.title,
                 "version": next_version,
+                "canon": (
+                    await knowledge_graph_service.canon(
+                        session, project, normalized_text
+                    )
+                ).text,
             },
         )
         result = await screenplay_agent.run(ctx)
@@ -283,6 +289,7 @@ class ScreenplayService:
             event_type="screenplay_approved",
         )
         await session.flush()
+        await knowledge_graph_service.ingest(session, project)
         return row.payload
 
 

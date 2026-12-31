@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import CharacterServiceClient, DatabricksAppAuthenticator
-from .config import DEFAULT_PLANNER_MODEL, DEFAULT_TRANSCRIPTION_MODEL
+from .config import (
+    DEFAULT_PLANNER_MODEL,
+    DEFAULT_TRANSCRIPTION_MODEL,
+    modal_client,
+)
 from .elevenlabs_flows import (
     DEFAULT_IMAGE_MODEL,
     DEFAULT_VIDEO_MODEL,
@@ -15,6 +19,7 @@ from .elevenlabs_flows import (
 )
 from .jobs import DatabricksJobRunner, RecordingJobRunner
 from .llm import DEFAULT_BASE_URL, LLMClient
+from .modal_services import FaceFusionClient, TribeClient
 from .providers import ElevenLabsProvider, ElevenLabsVideoProvider, LLMPlanner
 from .proxy import DatabricksProviderProxy
 from .storage import WorkflowStore
@@ -118,6 +123,8 @@ def _runtime(args: argparse.Namespace) -> VideoWorkers:
         planner = proxy
         images = proxy
         transcriber = proxy
+        tribe = proxy
+        faces = proxy
         videos = proxy.video_adapter()
     else:
         elevenlabs_key = os.getenv("ELEVENLABS_API_KEY", "")
@@ -139,6 +146,8 @@ def _runtime(args: argparse.Namespace) -> VideoWorkers:
             model=args.video_model,
             resolution=args.video_resolution,
         )
+        tribe = modal_client(TribeClient, "TRIBE")
+        faces = modal_client(FaceFusionClient, "FACEFUSION")
     return VideoWorkers(
         workflow=workflow,
         store=store,
@@ -148,6 +157,8 @@ def _runtime(args: argparse.Namespace) -> VideoWorkers:
         videos=videos,
         transcriber=transcriber,
         jobs=jobs,
+        tribe=tribe,
+        faces=faces,
     )
 
 

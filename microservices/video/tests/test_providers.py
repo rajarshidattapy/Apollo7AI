@@ -107,7 +107,7 @@ def test_critic_rejects_a_report_that_does_not_match_the_schema() -> None:
         )
 
     with pytest.raises(ProviderServiceError) as error:
-        planner(handler).critique({})
+        planner(handler).critique({"frame_data_urls": ["data:image/jpeg;base64,AA=="]})
     assert error.value.code == "llm_request_failed"
     assert error.value.retryable is False
 
@@ -217,3 +217,42 @@ def test_images_are_returned_as_png_and_audio_is_transcribed(tmp_path: Path) -> 
     audio = tmp_path / "audio.wav"
     audio.write_bytes(b"RIFF")
     assert provider.transcribe(str(audio)) == "We made it."
+
+
+def test_critic_reviews_without_images_when_the_model_rejects_them() -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        if any(isinstance(item["content"], list) for item in body["messages"]):
+            return httpx.Response(400, json={"error": "Image input not supported"})
+        report = {
+            "passed": True,
+            "dialogue_score": 0.9,
+            "issues": [],
+            "retry_prompt": None,
+        }
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": json.dumps(report)}}]}
+        )
+
+    result = planner(handler).critique(
+        {"frame_data_urls": ["data:image/jpeg;base64,AA=="]}
+    )
+    assert result.value["dialogue_score"] == 0.9
+    assert result.value["identity_score"] is None
+    schema = requests[-1]["response_format"]["json_schema"]["schema"]
+    assert "identity_score" not in schema["properties"]
+    assert "engagement" not in schema["properties"]
+
+
+def test_critic_must_score_visuals_when_it_can_see_them() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        report = {**REPORT, "identity_score": None}
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": json.dumps(report)}}]}
+        )
+
+    with pytest.raises(ProviderServiceError):
+        planner(handler).critique({"frame_data_urls": ["data:image/jpeg;base64,AA=="]})

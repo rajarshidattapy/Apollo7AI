@@ -1,5 +1,6 @@
 import json
 import time
+from collections.abc import Sequence
 from typing import Any, TypeVar
 
 import openai
@@ -94,18 +95,32 @@ async def complete_structured(
     user_prompt: str,
     output_model: type[T],
     model: str | None = None,
+    images: Sequence[str] = (),
 ) -> tuple[T, LLMUsage]:
     """Return a validated ``output_model``.
 
     Strict JSON schemas are tried first. Many OpenAI-compatible providers do not
     support them, so this falls back to JSON mode, then to plain text, with the
-    schema written into the prompt.
+    schema written into the prompt. ``images`` are data URLs or public URLs.
     """
     client = get_llm_client()
     model_name = model or settings.screenplay_model
-    messages: list[dict[str, str]] = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
+        {
+            "role": "user",
+            "content": (
+                [
+                    {"type": "text", "text": user_prompt},
+                    *(
+                        {"type": "image_url", "image_url": {"url": url}}
+                        for url in images
+                    ),
+                ]
+                if images
+                else user_prompt
+            ),
+        },
     ]
     sampling = _sampling_parameters(model_name)
     start = time.monotonic()

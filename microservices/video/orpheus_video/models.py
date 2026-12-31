@@ -219,15 +219,18 @@ class CriticIssue(BaseModel):
 class CriticReport(BaseModel):
     passed: bool
     attempt: int
-    identity_score: float
-    anchor_score: float
-    continuity_score: float
-    action_score: float
-    camera_score: float
+    # The visual and overall scores are null when the LLM cannot read images.
+    identity_score: float | None
+    anchor_score: float | None
+    continuity_score: float | None
+    action_score: float | None
+    camera_score: float | None
     dialogue_score: float | None = None
-    overall_score: float
+    overall_score: float | None
     issues: list[CriticIssue] = Field(default_factory=list)
     retry_prompt: str | None = None
+    # TRIBE's predicted engagement. Null when TRIBE is not configured or failed.
+    engagement: dict[str, Any] | None = None
     model: str
     created_at: str
 

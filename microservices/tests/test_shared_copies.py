@@ -20,6 +20,10 @@ SERVICES = ROOT / "microservices"
             SERVICES / "audio/llm.py",
             SERVICES / "video/orpheus_video/llm.py",
         ],
+        [
+            SERVICES / "video/orpheus_video/modal_services.py",
+            ROOT / "backend/app/integrations/media_service/modal_services.py",
+        ],
     ],
 )
 def test_copies_match(paths: list[Path]) -> None:

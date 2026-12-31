@@ -3,9 +3,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.base import AgentContext
 from app.agents.video_gen_prompt_agent import video_gen_prompt_agent
 from app.core.errors import AppError
+from app.core.knowledge_graph import compact_json, known_video_characters
 from app.domain.production_bible import ProjectProductionBible
 from app.domain.video_gen_prompt import VideoGenPromptPackage
 from app.models.orm import AgentRunORM, ProjectORM
+from app.services.knowledge_graph_service import knowledge_graph_service
 from app.services.screenplay_service import screenplay_service
 
 
@@ -32,6 +34,10 @@ class VideoGenPromptService:
             except Exception:
                 style_bible = None
 
+        canon = await knowledge_graph_service.canon(
+            session, project, compact_json(screenplay.get("scenes"))
+        )
+        known = known_video_characters(canon)
         ctx = AgentContext(
             project_id=project.id,
             workflow_run_id=project.current_workflow_run_id,
@@ -39,6 +45,8 @@ class VideoGenPromptService:
                 "screenplay": screenplay,
                 "title": project.title,
                 "style_bible": style_bible or {},
+                "canon": canon.text,
+                "known_characters": known,
             },
         )
         result = await video_gen_prompt_agent.run(ctx)
@@ -61,12 +69,24 @@ class VideoGenPromptService:
         )
         # Cache on project creative preferences for later handoff to video MS
         prefs = dict(project.creative_preferences or {})
-        prefs["video_gen_prompt"] = result.data.model_dump(mode="json")
+        prefs["video_gen_prompt"] = {
+            **result.data.model_dump(mode="json"),
+            # Which characters have a new look for the knowledge graph to record.
+            "new_characters": (
+                []
+                if result.model.startswith("mock")
+                else [
+                    item.character_id
+                    for item in result.data.character_prompts[len(known) :]
+                ]
+            ),
+        }
         project.creative_preferences = prefs
         from sqlalchemy.orm.attributes import flag_modified
 
         flag_modified(project, "creative_preferences")
         await session.flush()
+        await knowledge_graph_service.ingest(session, project)
         return result.data
 
     async def get_cached(

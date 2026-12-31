@@ -90,6 +90,8 @@ class CinematicProjectCreate(BaseModel):
     autopilot_mode: AutopilotMode = AutopilotMode.SUPERVISED
     budget_limit_usd: float | None = Field(default=None, gt=0, le=10_000)
     narration_mode: Literal["voice_over", "light_dialogue", "silent"] = "voice_over"
+    # Makes this film the next episode of that project's series.
+    continues_project_id: UUID | None = None
 
     @model_validator(mode="after")
     def validate_tone(self) -> CinematicProjectCreate:

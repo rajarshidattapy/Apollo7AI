@@ -73,11 +73,15 @@ Per-scene film strip with approval state and score, script beat, audio stem, Dir
 
 ### Neural critic (TRIBE)
 
-An optional RunPod-hosted TRIBE v2 service predicts fMRI-like cortical response from a generated video, ranks the weakest 10-second windows, and returns generator-ready revision instructions.
+Clips are reviewed by two critics together. A hosted TRIBE v2 service (`TRIBE_URL`, `TRIBE_TOKEN`) predicts fMRI-like cortical response second by second, which marks the weak moments. The LLM checks identity, continuity, action and camera on sampled frames, if the chosen model accepts images. A rejected clip gets one automatic retry.
 
 ![TRIBE brain-response analysis](public/image.png)
 
-> TRIBE predicts an *average subject's* cortical response. It does not verify character identity or dialogue correctness. Its absolute score is marked `experimental_default`; use the weakest-window ranking and direction of change, and keep the visual/identity critic alongside it.
+> TRIBE predicts an *average subject's* cortical response. It does not verify character identity or dialogue correctness. Its values are uncalibrated, so a clip is only compared with itself. TRIBE code and weights are CC-BY-NC-4.0: non-commercial use only, with attribution.
+
+### Face lock (FaceFusion)
+
+A hosted FaceFusion service (`FACEFUSION_URL`, `FACEFUSION_TOKEN`) puts a character's approved face onto each generated keyframe that shows only that character. The clip then starts from that frame.
 
 ---
 
@@ -113,7 +117,7 @@ An optional RunPod-hosted TRIBE v2 service predicts fMRI-like cortical response 
                                        ▼
                               ┌──────────────────┐
                               │  TRIBE critic    │
-                              │  RunPod GPU      │
+                              │  hosted (Modal)  │
                               │  engagement proxy│
                               └──────────────────┘
 
@@ -147,7 +151,7 @@ OrpheusAI/
 │   ├── app/domain/               domain models (production, continuity, bible…)
 │   ├── app/integrations/         character / media / video / LLM clients
 │   ├── app/workers/              ARQ background tasks
-│   ├── alembic/                  migrations (001 → 006)
+│   ├── alembic/                  migrations (001 → 007)
 │   ├── postman/                  collections + local environment
 │   └── scripts/                  curl smoke tests + sample stories
 │
@@ -155,7 +159,6 @@ OrpheusAI/
 │   ├── character/                Databricks App — normalize + 8-angle identity grid
 │   ├── video/                    Databricks App — plan, keyframes, generate, critic, assemble
 │   ├── audio/                    ElevenLabs dialogue + music + SRT + cue sheet
-│   ├── tribe/                    RunPod TRIBE v2 neural engagement critic
 │   └── app/                      legacy monolith (scene API, being retired)
 │
 ├── docs/CINEMATIC_SHORTS.md      the end-to-end production spec
@@ -205,6 +208,18 @@ A generated scene passes only with no critical issue and all of:
 - overall ≥ **0.80**
 
 Transport retries don't consume the one automatic creative retry. After two creative failures the scene enters `needs_attention` with its approved image snapshot untouched.
+
+### Series memory (knowledge graph)
+
+Create a project with `continues_project_id` to make it the next episode of that project's series. Approved scripts, casts, locations, props and the visual bible are recorded as facts in Postgres (`kg_entities`, `kg_facts`, `kg_links`). Recording uses no LLM calls.
+
+Later episodes then use the graph instead of old scripts:
+
+- The brief, script, world, video-prompt and scene-review prompts get only the facts about what the new story mentions, up to `KG_CONTEXT_TOKEN_BUDGET` tokens, however long the series is.
+- Known characters, places, props and the visual bible are reused by ID, so the LLM only describes new ones. Unchanged entities also reuse their approved images.
+- The world prompt gets the passages of a long source story that describe the script's cast and places, not the whole story again.
+
+Changing an established look, layout or material raises a conflict. Accept the change or keep the earlier value in the project overview, or through the API. Keeping the earlier value protects later episodes; it does not rewrite the episode that made the change.
 
 ---
 
@@ -317,6 +332,9 @@ uv pip install -e . && set -a && source .env && set +a && orpheus-audio
 | Variable | Purpose |
 |---|---|
 | `SARVAM_API_KEY` | Speech fallback when ElevenLabs has no key or fails |
+| `TRIBE_URL` / `TRIBE_TOKEN` | Hosted TRIBE v2 engagement critic. Optional |
+| `FACEFUSION_URL` / `FACEFUSION_TOKEN` | Hosted FaceFusion face lock for keyframes. Optional; adds one image generation per single-character shot |
+| `KG_CONTEXT_TOKEN_BUDGET` | Most tokens of earlier-episode facts added to one LLM call. Default `1200` |
 | `ELEVENLABS_IMAGE_MODEL` / `ELEVENLABS_VIDEO_MODEL` | Default `gemini-3-pro-image` / `veo-3.1-fast-generate-001` |
 | `OPENAI_REASONING_MODEL` / `OPENAI_SCREENPLAY_MODEL` | Use a different model for one job |
 
@@ -341,7 +359,7 @@ uv pip install -e . && set -a && source .env && set +a && orpheus-audio
 
 ### Video service
 
-`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` (planner and critic; the model must accept images), `ELEVENLABS_API_KEY`, `ELEVENLABS_VIDEO_MODEL`, `ELEVENLABS_VIDEO_RESOLUTION=1080p`.
+`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` (planner and critic; visual checks need a model that accepts images), `ELEVENLABS_API_KEY`, `ELEVENLABS_VIDEO_MODEL`, `ELEVENLABS_VIDEO_RESOLUTION=1080p`, `TRIBE_URL` / `TRIBE_TOKEN` (engagement critic), `FACEFUSION_URL` / `FACEFUSION_TOKEN` (face lock).
 
 Server-owned model defaults — recorded by the workflow, never selectable from the browser: `gpt-5.6`, `gemini-3-pro-image`, `scribe_v2`, `veo-3.1-fast-generate-001`.
 
@@ -370,6 +388,7 @@ POST   /v1/projects/{id}/characters/extract           POST /v1/projects/{id}/cha
 POST   /v1/projects/{id}/scenes/plan                  GET  /v1/projects/{id}/scenes
 POST   /v1/projects/{id}/scenes/{sid}/generate|review|approve|regenerate
 GET    /v1/projects/{id}/reviews                      POST /v1/projects/{id}/exports
+GET    /v1/projects/{id}/continuity                   POST /v1/projects/{id}/continuity/conflicts/{cid}
 POST   /v1/webhooks/media
 ```
 
@@ -490,7 +509,6 @@ Lakeflow workers receive an App-audience token and a narrow proxy token — neve
 | [`microservices/video/README.md`](microservices/video/README.md) | Video service contract, approval snapshots, model policy |
 | [`microservices/character/README.md`](microservices/character/README.md) | Character normalization + angle grid |
 | [`microservices/audio/README.md`](microservices/audio/README.md) | ElevenLabs dialogue/music service |
-| [`microservices/tribe/README.md`](microservices/tribe/README.md) | TRIBE neural critic, calibration caveats |
 | [`microservices/SCENE_VIDEO_PIPELINE.md`](microservices/SCENE_VIDEO_PIPELINE.md) | Why scenes need visual state, not just narrative meaning |
 
 ---

@@ -22,7 +22,7 @@ already have a completed, checksum-valid `angle_grid` in the character service.
    versions and SHA-256 checksums when approving a scene.
 5. Approval atomically queues one scene-generation job. ElevenLabs creates
    anchored clips (4, 6, or 8 seconds with the default Veo model), which are
-   normalized and evaluated by a multimodal LLM critic. One timestamp-guided creative retry is automatic.
+   normalized and evaluated by the LLM and TRIBE v2 critics. One timestamp-guided creative retry is automatic.
 6. Passing scene videos publish automatically. When every scene passes, the
    assembly job publishes the final H.264/AAC project MP4 and writes its
    manifest last.
@@ -208,8 +208,8 @@ Prerequisites:
 - The Video App identity needs `READ` on the existing character-service
   `elevenlabs_api_key` secret. The value is referenced, never copied into source or bundle
   variables.
-- App egress to `api.elevenlabs.io`, the signed download URLs it returns, and
-  your LLM provider, and Lakeflow egress to both private
+- App egress to `api.elevenlabs.io`, the signed download URLs it returns, your
+  LLM provider, and the TRIBE and FaceFusion hosts, and Lakeflow egress to both private
   Databricks Apps and the configured Python package index.
 - `SELECT` access to `system.billing.usage` and
   `system.billing.list_prices` for the worker identity used by the hourly cost
@@ -245,6 +245,13 @@ databricks secrets put-secret \
   orpheus_video_secrets \
   openai_api_key \
   --string-value "$OPENAI_API_KEY"
+
+for name in TRIBE_URL TRIBE_TOKEN FACEFUSION_URL FACEFUSION_TOKEN; do
+  databricks secrets put-secret \
+    orpheus_video_secrets \
+    "$(echo "$name" | tr '[:upper:]' '[:lower:]')" \
+    --string-value "${!name}"
+done
 
 WORKER_PROXY_TOKEN="$(openssl rand -hex 32)"
 databricks secrets put-secret \
@@ -283,7 +290,9 @@ provider egress point and its internal provider routes are omitted from OpenAPI.
 
 The LLM is any OpenAI-compatible provider: set `OPENAI_BASE_URL`,
 `OPENAI_API_KEY`, and `OPENAI_MODEL` (default `gpt-5.6`). The critic sends video
-frames, so the model must accept image input. If a provider does not support
+frames. If the model rejects images, the critic reviews only dialogue and pacing,
+leaves the visual scores empty, and nothing checks identity automatically: use a
+model that accepts images to get visual checks. If a provider does not support
 strict JSON schemas, the service falls back to JSON mode and then plain text.
 
 Images, video, and transcription come only from ElevenLabs. The defaults are
@@ -300,7 +309,19 @@ Each clip is conditioned on its approved start frame, and on its approved end
 frame when the shot requires one. Frames and character reference images cannot
 be combined, so identity is carried by the approved frames.
 
-The critic passes only when it reports no critical issue and meets all of:
+When `FACEFUSION_URL` and `FACEFUSION_TOKEN` are set, each generated frame that
+shows exactly one character gets that character's approved face from FaceFusion.
+FaceFusion cannot tell characters apart, so frames with several are left alone. If
+a swap fails, the original frame is used.
+
+When `TRIBE_URL` and `TRIBE_TOKEN` are set, TRIBE v2 predicts engagement for each
+finished scene. Its values are uncalibrated, so a scene is only compared with
+itself: a dip of 25% below its average, or a 15% fall in the second half, triggers
+the one automatic retry. TRIBE alone never blocks a scene. TRIBE's code and weights
+are CC-BY-NC-4.0: non-commercial use only, with attribution.
+
+The critic passes only when it reports no critical issue and every score it could
+give meets its minimum:
 
 - identity and anchor scores at least 0.85;
 - continuity and dialogue scores at least 0.80;
