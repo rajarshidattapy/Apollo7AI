@@ -480,6 +480,8 @@ It stops at generated approval images by default; `VIDEO_INTEGRATION_APPROVE_FIR
 
 **Backend** — any container host with Postgres (Lakebase) + Redis reachable, plus at least one ARQ worker running `app.workers.story_tasks.WorkerSettings`.
 
+**Automatic deploy** — a push to `main` that touches `microservices/` runs [`deploy-microservices.yml`](.github/workflows/deploy-microservices.yml): it tests all three services, then deploys them to the `dev` target as the `orpheus-deployer` service principal. You can also start it from the Actions tab. It needs the repository variable `DATABRICKS_CLIENT_ID` and the secret `DATABRICKS_CLIENT_SECRET` (expires 2027-12-31). A change that would delete a schema or volume fails instead of deleting data. Provider keys live in Databricks secret scopes and are not touched. Avoid deploying `dev` by hand under your own account: `orpheus-deployer` owns those resources.
+
 **Character / Video / Audio services** — Databricks Asset Bundles (Apps + serverless Lakeflow Jobs + Unity Catalog Volumes + Delta):
 
 ```bash
