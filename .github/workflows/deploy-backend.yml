@@ -1,0 +1,57 @@
+name: Deploy backend
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - ".github/workflows/deploy-backend.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run --isolated --no-project --python 3.12 --with-requirements requirements.txt python -m pytest
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Lists the backend under Deployments on GitHub.
+    environment:
+      name: backend
+      url: https://apollo7ai-backend.onrender.com
+    steps:
+      - name: Start the Render deploy
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: curl -fsS -o /dev/null -X POST "$HOOK&ref=$GITHUB_SHA"
+
+      # The old version keeps serving until the new one is healthy, so check which
+      # commit answers.
+      - name: Wait until this commit is live
+        run: |
+          for _ in $(seq 80); do
+            commit=$(curl -fsS -m 60 https://apollo7ai-backend.onrender.com/health | jq -r .commit) || true
+            [ "$commit" = "$GITHUB_SHA" ] && exit 0
+            sleep 15
+          done
+          echo "::error::Render did not put $GITHUB_SHA live. Check the deploy log in Render."
+          exit 1

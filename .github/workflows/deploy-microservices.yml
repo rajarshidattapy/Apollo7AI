@@ -38,6 +38,20 @@ jobs:
   deploy:
     needs: test
     runs-on: ubuntu-latest
+    # One at a time, in this order: video calls the character app. A failure does
+    # not stop the others.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        service: [character, video, audio]
+    # Lists each service under Deployments on GitHub.
+    environment:
+      name: ${{ matrix.service }}
+      url: https://orpheus-${{ matrix.service }}-dev-7474657240663242.aws.databricksapps.com
+    defaults:
+      run:
+        working-directory: microservices/${{ matrix.service }}
     timeout-minutes: 30
     env:
       DATABRICKS_CLIENT_ID: ${{ vars.DATABRICKS_CLIENT_ID }}
@@ -53,25 +67,7 @@ jobs:
 
       # No --auto-approve: a change that would delete a schema or volume fails
       # here instead of deleting data.
-      - name: Deploy character
-        working-directory: microservices/character
-        run: |
-          databricks bundle deploy -t dev
-          databricks bundle run -t dev character_schema_bootstrap
-          databricks bundle run -t dev character_app
-
-      # Video calls the character app, so it goes second.
-      - name: Deploy video
-        working-directory: microservices/video
-        run: |
-          databricks bundle deploy -t dev
-          databricks bundle run -t dev video_schema_bootstrap
-          databricks bundle run -t dev video_app
-
-      # Audio is independent: deploy it even if character or video failed.
-      - name: Deploy audio
-        if: ${{ !cancelled() }}
-        working-directory: microservices/audio
-        run: |
-          databricks bundle deploy -t dev
-          databricks bundle run -t dev audio_app
+      - run: databricks bundle deploy -t dev
+      - if: matrix.service != 'audio' # audio has no tables
+        run: databricks bundle run -t dev ${{ matrix.service }}_schema_bootstrap
+      - run: databricks bundle run -t dev ${{ matrix.service }}_app

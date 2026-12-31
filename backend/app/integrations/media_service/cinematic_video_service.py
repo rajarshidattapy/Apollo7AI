@@ -15,6 +15,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.config import Settings, settings
+from app.integrations.databricks_auth import service_token
 from app.domain.production import (
     CharacterSpec,
     CinematicScript,
@@ -332,8 +333,11 @@ class CinematicVideoServiceClient:
 
     def _headers(self, *, idempotency_key: str | None = None) -> dict[str, str]:
         headers = {"Accept": "application/json"}
-        if self.settings.media_service_token:
-            headers["Authorization"] = f"Bearer {self.settings.media_service_token}"
+        token = service_token(
+            self.settings.media_service_token, self.settings.media_service_base_url
+        )
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         return headers

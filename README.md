@@ -6,7 +6,7 @@ Not an AI video generator. Not a generative dashboard. A supervised production h
 
 Demo: [https://youtu.be/Gf0lm0jZH7o](https://youtu.be/Gf0lm0jZH7o)
 
-Deployed link: [https://orpheusai-eight.vercel.app](https://orpheusai-eight.vercel.app/)
+Deployed link: [https://apollo7ai.vercel.app](https://apollo7ai.vercel.app/)
 
 ![Apollo7 landing](public/landing.png)
 
@@ -111,7 +111,7 @@ A hosted FaceFusion service (`FACEFUSION_URL`, `FACEFUSION_TOKEN`) puts a charac
 │ :8003          │            │  :8004           │          │  ElevenLabs      │
 │ normalize +    │            │  plan · keyframes│          │  dialogue, music │
 │ 8-angle grid   │            │  ElevenLabs video│          │  SRT, cue sheet  │
-│ ElevenLabs img │            │  critic · assemble│         │                  │
+│ ElevenLabs img │            │  critic ·assemble│          │                  │
 └────────────────┘            └────────┬─────────┘          └──────────────────┘
                                        │
                                        ▼
@@ -476,11 +476,11 @@ It stops at generated approval images by default; `VIDEO_INTEGRATION_APPROVE_FIR
 
 ## Deployment
 
-**Frontend** — Vercel. Set `NEXT_PUBLIC_API_URL` and the Clerk keys.
+**Frontend** — Vercel project `apollo7ai`, connected to this repository with `frontend` as its root directory. A push to `main` deploys to production and any other branch gets a preview; a build with type or lint errors is not published. The Clerk keys are set in the Vercel project. Once the backend is hosted, set `NEXT_PUBLIC_API_URL` there and redeploy (it is fixed at build time), and add the site to `CORS_ORIGINS` and `CLERK_AUTHORIZED_PARTIES` in the backend.
 
-**Backend** — any container host with Postgres (Lakebase) + Redis reachable, plus at least one ARQ worker running `app.workers.story_tasks.WorkerSettings`.
+**Backend** — Render web service `apollo7ai-backend`, built from `backend/Dockerfile`, with a Supabase Postgres database. A push to `main` that changes `backend/` runs [`deploy-backend.yml`](.github/workflows/deploy-backend.yml): it tests the backend, starts the Render deploy through the `RENDER_DEPLOY_HOOK_URL` secret, and waits until the new commit is live. Database migrations run on start. Settings and keys live in the Render service. The backend signs in to the Databricks services as the `orpheus-backend` service principal (its secret expires 2027-12-31). Without `REDIS_URL`, background jobs run inside the web process; to use Redis, also run a worker with `arq app.workers.story_tasks.WorkerSettings`.
 
-**Automatic deploy** — a push to `main` that touches `microservices/` runs [`deploy-microservices.yml`](.github/workflows/deploy-microservices.yml): it tests all three services, then deploys them to the `dev` target as the `orpheus-deployer` service principal. You can also start it from the Actions tab. It needs the repository variable `DATABRICKS_CLIENT_ID` and the secret `DATABRICKS_CLIENT_SECRET` (expires 2027-12-31). A change that would delete a schema or volume fails instead of deleting data. Provider keys live in Databricks secret scopes and are not touched. Avoid deploying `dev` by hand under your own account: `orpheus-deployer` owns those resources.
+**Automatic deploy** — a push to `main` that touches `microservices/` runs [`deploy-microservices.yml`](.github/workflows/deploy-microservices.yml): it tests all three services, then deploys them one after another to the `dev` target as the `orpheus-deployer` service principal. You can also start it from the Actions tab. It needs the repository variable `DATABRICKS_CLIENT_ID` and the secret `DATABRICKS_CLIENT_SECRET` (expires 2027-12-31). A change that would delete a schema or volume fails instead of deleting data. Provider keys live in Databricks secret scopes and are not touched. Avoid deploying `dev` by hand under your own account: `orpheus-deployer` owns those resources.
 
 **Character / Video / Audio services** — Databricks Asset Bundles (Apps + serverless Lakeflow Jobs + Unity Catalog Volumes + Delta):
 

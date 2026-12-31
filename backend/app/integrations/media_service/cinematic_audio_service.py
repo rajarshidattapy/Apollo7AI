@@ -7,6 +7,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.config import Settings, settings
+from app.integrations.databricks_auth import service_token
 from app.integrations.media_service.speech import synthesize
 
 
@@ -37,8 +38,11 @@ class CinematicAudioServiceClient:
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
-        if self.settings.audio_service_token:
-            headers["Authorization"] = f"Bearer {self.settings.audio_service_token}"
+        token = service_token(
+            self.settings.audio_service_token, self.settings.audio_service_base_url
+        )
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         return headers
 
     async def render(

@@ -8,6 +8,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.config import Settings, settings
+from app.integrations.databricks_auth import service_token
 from app.integrations.media_service.elevenlabs_flows import (
     ElevenLabsFlows,
     image_request,
@@ -54,8 +55,11 @@ class CinematicAssetServiceClient:
                 self.settings.cinematic_worker_proxy_token or ""
             ),
         }
-        if self.settings.media_service_token:
-            headers["Authorization"] = f"Bearer {self.settings.media_service_token}"
+        token = service_token(
+            self.settings.media_service_token, self.settings.media_service_base_url
+        )
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         return headers
 
     def _character_headers(
@@ -64,8 +68,11 @@ class CinematicAssetServiceClient:
         idempotency_key: str | None = None,
     ) -> dict[str, str]:
         headers = {"Accept": "application/json"}
-        if self.settings.character_service_token:
-            headers["Authorization"] = f"Bearer {self.settings.character_service_token}"
+        token = service_token(
+            self.settings.character_service_token, self.settings.character_service_base_url
+        )
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         return headers

@@ -118,7 +118,7 @@ class Settings(BaseSettings):
 
     # Scene / Video Generation Databricks App (or local video service)
     video_service_base_url: str = (
-        "https://orpheus-video-dev-7474659656753739.aws.databricksapps.com"
+        "https://orpheus-video-dev-7474657240663242.aws.databricksapps.com"
     )
     video_service_token: str | None = None
     video_service_timeout_seconds: float = 120.0

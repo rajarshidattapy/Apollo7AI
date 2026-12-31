@@ -8,6 +8,7 @@ import httpx
 
 from app.config import settings
 from app.core.errors import AppError
+from app.integrations.databricks_auth import service_token
 
 
 class VideoServiceClient:
@@ -17,7 +18,7 @@ class VideoServiceClient:
 
     @property
     def token(self) -> str | None:
-        return settings.video_service_token
+        return service_token(settings.video_service_token, self.base_url)
 
     @property
     def timeout(self) -> float:

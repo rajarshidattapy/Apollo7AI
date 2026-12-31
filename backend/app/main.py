@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -103,6 +104,7 @@ async def health_check() -> HealthResponse:
         timestamp=datetime.now(timezone.utc),
         database=db_status,
         redis=redis_status,
+        commit=os.getenv("RENDER_GIT_COMMIT"),
     )
 
 

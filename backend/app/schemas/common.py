@@ -13,6 +13,8 @@ class HealthResponse(BaseModel):
     timestamp: datetime
     database: str = "unknown"
     redis: str = "unknown"
+    # The deployed Git commit, so CI can tell when a new version is live.
+    commit: str | None = None
 
 
 class AcceptedResponse(BaseModel):

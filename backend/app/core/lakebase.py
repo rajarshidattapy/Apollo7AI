@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import re
+import ssl
 from functools import lru_cache
+from pathlib import Path
 from urllib.parse import quote_plus
 
 from app.config import settings
+
+SUPABASE_CA = Path(__file__).resolve().parents[2] / "certs" / "supabase-ca.crt"
 
 
 @lru_cache(maxsize=1)
@@ -13,7 +18,7 @@ def _workspace_client():
     from databricks.sdk import WorkspaceClient
 
     if not settings.databricks_host:
-        raise RuntimeError("DATABRICKS_HOST is required for Lakebase OAuth auth")
+        raise RuntimeError("DATABRICKS_HOST is required for Databricks auth")
 
     kwargs: dict = {"host": settings.databricks_host}
     if settings.databricks_client_id and settings.databricks_client_secret:
@@ -40,7 +45,8 @@ def generate_lakebase_password() -> str:
 def build_database_url() -> str:
     """Resolve the async SQLAlchemy URL for Postgres / Lakebase."""
     if settings.database_url:
-        return settings.database_url
+        # Supabase and others show plain postgres:// URLs; the app uses asyncpg.
+        return re.sub(r"^postgres(ql)?://", "postgresql+asyncpg://", settings.database_url)
 
     if settings.pg_host and settings.pg_user:
         user = quote_plus(settings.pg_user)
@@ -56,7 +62,10 @@ def build_database_url() -> str:
 
 
 def database_connect_args() -> dict:
-    """Connect args for asyncpg. Lakebase requires SSL."""
+    """Connect args for asyncpg. Lakebase and Supabase require SSL."""
+    if ".supabase.co" in build_database_url():
+        # Supabase signs its certificates with its own authority.
+        return {"ssl": ssl.create_default_context(cafile=str(SUPABASE_CA))}
     if settings.database_ssl is True:
         return {"ssl": True}
     if settings.database_ssl is False:
