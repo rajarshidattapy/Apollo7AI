@@ -1,0 +1,67 @@
+name: Deploy frontend
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/deploy-frontend.yml"
+
+permissions:
+  contents: read
+  deployments: read
+
+# Vercel publishes only the newest commit, so stop waiting for older ones.
+concurrency:
+  group: deploy-frontend
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npx tsc --noEmit
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Lists the frontend under Deployments on GitHub.
+    environment:
+      name: frontend
+      url: https://apollo7ai.vercel.app
+    steps:
+      # Vercel builds and publishes every push to main through its GitHub
+      # connection. This only follows that deploy and reports the result.
+      - name: Wait until Vercel has published this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 60); do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/deployments?sha=$GITHUB_SHA&environment=Production" --jq '.[0].id // empty') || true
+            state=""
+            if [ -n "$id" ]; then
+              state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses" --jq '.[0].state // empty') || true
+            fi
+            case "$state" in
+              success) exit 0 ;;
+              failure | error) echo "::error::The Vercel build failed. Check its log in Vercel."; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Vercel did not publish $GITHUB_SHA. Check the project in Vercel."
+          exit 1
